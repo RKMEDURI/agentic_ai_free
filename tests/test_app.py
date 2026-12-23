@@ -356,4 +356,33 @@ def test_excel_timetable_skips_empty_days():
     assert "CFOA - Practical" in cal["sessions"][2]["slot"]
 
 
+def test_openrouter_daily_limit_jumps_to_groq(monkeypatch):
+    import asyncio
+    from backend import llm
+
+    attempted = []
+
+    async def fake_call_provider(provider, api_key, model, messages, **kwargs):
+        attempted.append((provider, model))
+        if provider == "openrouter":
+            raise RuntimeError("OpenRouter (Free Models) error (429): Rate limit exceeded: free-models-per-day.")
+        return "Groq OK"
+
+    monkeypatch.setattr(llm, "_call_provider", fake_call_provider)
+    res = asyncio.run(
+        llm.generate_text(
+            [{"role": "user", "content": "hi"}],
+            primary_provider="openrouter",
+            primary_model="google/gemma-4-31b-it:free",
+            groq_api_key="gsk-test",
+            openrouter_api_key="sk-or-test",
+        )
+    )
+    assert res["provider"] == "groq"
+    assert res["text"] == "Groq OK"
+    # Must NOT waste retries on other OpenRouter models after free-models-per-day
+    assert len([p for p, _ in attempted if p == "openrouter"]) == 1
+
+
+
 

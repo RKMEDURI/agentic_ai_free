@@ -214,7 +214,10 @@ async def generate_text(
 
     deadline = time.monotonic() + total_budget_seconds
     last_error: Exception | None = None
+    openrouter_daily_exhausted = False
     for provider, key, model in candidates:
+        if provider == "openrouter" and openrouter_daily_exhausted:
+            continue
         if last_error is not None and time.monotonic() >= deadline:
             logger.warning("LLM fallback time budget (%.0fs) exhausted.", total_budget_seconds)
             break
@@ -234,6 +237,15 @@ async def generate_text(
             return result
         except Exception as exc:
             logger.warning("LLM provider %s (%s) failed: %s", provider, model, exc)
+            err_lower = str(exc).lower()
+            if provider == "openrouter" and "free-models-per-day" in err_lower:
+                openrouter_daily_exhausted = True
+                last_error = RuntimeError(
+                    "OpenRouter daily free limit reached (50 requests/day without credits). "
+                    "Add a free Groq API key (console.groq.com — no credit card needed, much higher "
+                    "daily limits & faster responses) in Settings or GROQ_API_KEY env var."
+                )
+                continue
             # If Groq rejected json_mode on a particular model, retry once without it
             if json_mode and provider == "groq":
                 try:
