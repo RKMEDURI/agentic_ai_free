@@ -384,5 +384,33 @@ def test_openrouter_daily_limit_jumps_to_groq(monkeypatch):
     assert len([p for p, _ in attempted if p == "openrouter"]) == 1
 
 
+def test_groq_fallback_on_deprecated_404(monkeypatch):
+    import asyncio
+    from backend import llm
+
+    attempted = []
+
+    async def fake_call_provider(provider, api_key, model, messages, **kwargs):
+        attempted.append(model)
+        if model == "qwen/qwen3-32b":
+            raise RuntimeError("Groq error (404): model does not exist")
+        return "GPT-OSS OK"
+
+    monkeypatch.setattr(llm, "_call_provider", fake_call_provider)
+    res = asyncio.run(
+        llm.generate_text(
+            [{"role": "user", "content": "hi"}],
+            primary_provider="groq",
+            primary_model="qwen/qwen3-32b",
+            groq_api_key="gsk-test",
+            openrouter_api_key="",
+        )
+    )
+    assert res["model"] == "openai/gpt-oss-120b"
+    assert res["text"] == "GPT-OSS OK"
+    assert attempted == ["qwen/qwen3-32b", "openai/gpt-oss-120b"]
+
+
+
 
 

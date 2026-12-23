@@ -16,12 +16,11 @@ PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
     "groq": {
         "label": "Groq (Free Tier)",
         "base_url": "https://api.groq.com/openai/v1/chat/completions",
-        "default_model": "llama-3.3-70b-versatile",
+        "default_model": "openai/gpt-oss-120b",
         "models": [
-            {"id": "llama-3.3-70b-versatile", "label": "Llama 3.3 70B Versatile (Recommended)"},
-            {"id": "llama-3.1-8b-instant", "label": "Llama 3.1 8B Instant (Fastest)"},
-            {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "label": "Llama 4 Scout 17B"},
-            {"id": "qwen/qwen3-32b", "label": "Qwen 3 32B (Great for Telugu & Hindi)"},
+            {"id": "openai/gpt-oss-120b", "label": "GPT-OSS 120B (Recommended, Fastest 500 tok/s)"},
+            {"id": "openai/gpt-oss-20b", "label": "GPT-OSS 20B (Ultra Fast)"},
+            {"id": "qwen/qwen3.8-27b", "label": "Qwen 3.8 27B (Great for Telugu & Hindi)"},
         ],
     },
     "openrouter": {
@@ -38,6 +37,12 @@ PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
         ],
     },
 }
+
+GROQ_FALLBACK_MODELS = [
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+]
 
 OPENROUTER_FALLBACK_MODELS = [
     "google/gemma-4-31b-it:free",
@@ -196,12 +201,18 @@ async def generate_text(
     if keys[primary]:
         model = (primary_model or "").strip() or PROVIDER_CONFIGS[primary]["default_model"]
         _add(primary, keys[primary], model)
-        if primary == "openrouter":
+        if primary == "groq":
+            for fb in GROQ_FALLBACK_MODELS:
+                _add("groq", keys["groq"], fb)
+        elif primary == "openrouter":
             for fb in OPENROUTER_FALLBACK_MODELS:
                 _add("openrouter", keys["openrouter"], fb)
     if keys[secondary]:
         _add(secondary, keys[secondary], PROVIDER_CONFIGS[secondary]["default_model"])
-        if secondary == "openrouter":
+        if secondary == "groq":
+            for fb in GROQ_FALLBACK_MODELS:
+                _add("groq", keys["groq"], fb)
+        elif secondary == "openrouter":
             for fb in OPENROUTER_FALLBACK_MODELS:
                 _add("openrouter", keys["openrouter"], fb)
 
