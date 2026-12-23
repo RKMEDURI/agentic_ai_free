@@ -190,3 +190,31 @@ def test_pwa_routes_served(client):
     assert "VidyaAI" in client.get("/").text
     assert client.get("/manifest.webmanifest").status_code == 200
     assert client.get("/sw.js").status_code == 200
+
+
+def test_openrouter_fallback_on_404(monkeypatch):
+    import asyncio
+    from backend import llm
+
+    attempted = []
+
+    async def fake_call_provider(provider, api_key, model, messages, **kwargs):
+        attempted.append((provider, model))
+        if model == "meta-llama/llama-3.3-70b-instruct:free":
+            raise RuntimeError("OpenRouter error (404): unavailable for free")
+        return "Quiz JSON OK"
+
+    monkeypatch.setattr(llm, "_call_provider", fake_call_provider)
+    res = asyncio.run(
+        llm.generate_text(
+            [{"role": "user", "content": "hi"}],
+            primary_provider="openrouter",
+            primary_model="meta-llama/llama-3.3-70b-instruct:free",
+            groq_api_key="",
+            openrouter_api_key="sk-or-test",
+        )
+    )
+    assert res["text"] == "Quiz JSON OK"
+    assert res["model"] == "google/gemma-4-31b-it:free"
+    assert attempted[0] == ("openrouter", "meta-llama/llama-3.3-70b-instruct:free")
+    assert attempted[1] == ("openrouter", "google/gemma-4-31b-it:free")

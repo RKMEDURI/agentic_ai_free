@@ -26,16 +26,25 @@ PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
     "openrouter": {
         "label": "OpenRouter (Free Models)",
         "base_url": "https://openrouter.ai/api/v1/chat/completions",
-        "default_model": "meta-llama/llama-3.3-70b-instruct:free",
+        "default_model": "google/gemma-4-31b-it:free",
         "models": [
-            {"id": "meta-llama/llama-3.3-70b-instruct:free", "label": "Llama 3.3 70B Instruct (Free)"},
-            {"id": "google/gemma-3-27b-it:free", "label": "Gemma 3 27B IT (Free, Multilingual)"},
-            {"id": "deepseek/deepseek-r1-0528:free", "label": "DeepSeek R1 (Free, Reasoning)"},
-            {"id": "mistralai/mistral-small-3.1-24b-instruct:free", "label": "Mistral Small 3.1 24B (Free)"},
-            {"id": "qwen/qwen3-235b-a22b:free", "label": "Qwen 3 235B (Free, Multilingual)"},
+            {"id": "google/gemma-4-31b-it:free", "label": "Gemma 4 31B IT (Free, Best Multilingual)"},
+            {"id": "openrouter/free", "label": "OpenRouter Free Auto-Router (Never expires)"},
+            {"id": "google/gemma-4-26b-a4b-it:free", "label": "Gemma 4 26B A4B (Free, Fast)"},
+            {"id": "nvidia/nemotron-3-ultra-550b-a55b:free", "label": "Nemotron 3 Ultra 550B (Free)"},
+            {"id": "nvidia/nemotron-3.5-lightning:free", "label": "Nemotron 3.5 Lightning (Free, Fast)"},
+            {"id": "z-ai/glm-5.3:free", "label": "GLM 5.3 (Free, Strong JSON & Reasoning)"},
         ],
     },
 }
+
+OPENROUTER_FALLBACK_MODELS = [
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "z-ai/glm-5.3:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "openrouter/free",
+]
 
 LANGUAGE_INSTRUCTIONS: dict[str, str] = {
     "en": "Respond in clear, well-structured English.",
@@ -126,15 +135,29 @@ async def generate_text(
 ) -> dict[str, Any]:
     """Call the primary free LLM provider with automatic fallback to the secondary provider."""
     candidates: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(prov: str, key: str, model_id: str) -> None:
+        if not key or (prov, model_id) in seen:
+            return
+        seen.add((prov, model_id))
+        candidates.append((prov, key, model_id))
+
     primary = primary_provider if primary_provider in PROVIDER_CONFIGS else "groq"
     secondary = "openrouter" if primary == "groq" else "groq"
 
     keys = {"groq": (groq_api_key or "").strip(), "openrouter": (openrouter_api_key or "").strip()}
     if keys[primary]:
         model = (primary_model or "").strip() or PROVIDER_CONFIGS[primary]["default_model"]
-        candidates.append((primary, keys[primary], model))
+        _add(primary, keys[primary], model)
+        if primary == "openrouter":
+            for fb in OPENROUTER_FALLBACK_MODELS:
+                _add("openrouter", keys["openrouter"], fb)
     if keys[secondary]:
-        candidates.append((secondary, keys[secondary], PROVIDER_CONFIGS[secondary]["default_model"]))
+        _add(secondary, keys[secondary], PROVIDER_CONFIGS[secondary]["default_model"])
+        if secondary == "openrouter":
+            for fb in OPENROUTER_FALLBACK_MODELS:
+                _add("openrouter", keys["openrouter"], fb)
 
     if not candidates:
         raise LLMNotConfiguredError(

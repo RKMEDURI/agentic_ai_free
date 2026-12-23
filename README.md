@@ -23,7 +23,7 @@ A multilingual (**English · తెలుగు · हिन्दी**), mobile
   - **Optional Teacher Settings PIN** (disabled by default so anyone with the link has zero friction).
 - **Free AI Models (Automatic Fallback)**
   - **Groq (Free Tier)**: `llama-3.3-70b-versatile`, `llama-3.1-8b-instant`, `meta-llama/llama-4-scout-17b-16e-instruct`, `qwen/qwen3-32b`
-  - **OpenRouter (Free Models)**: `meta-llama/llama-3.3-70b-instruct:free`, `google/gemma-3-27b-it:free`, `deepseek/deepseek-r1-0528:free`, `mistralai/mistral-small-3.1-24b-instruct:free`, `qwen/qwen3-235b-a22b:free`
+  - **OpenRouter (Free Models)**: `google/gemma-4-31b-it:free`, `openrouter/free` (auto-router), `google/gemma-4-26b-a4b-it:free`, `nvidia/nemotron-3-ultra-550b-a55b:free`, `nvidia/nemotron-3.5-lightning:free`, `z-ai/glm-5.3:free`
   - If both API keys are configured, VidyaAI automatically falls back if one provider hits a rate limit.
 - **Web + Mobile App (PWA)**
   - Fully responsive desktop sidebar & mobile bottom navigation, light/dark themes, and installable on **Android, iOS, Windows, and macOS** straight from the browser (`Add to Home Screen`).
