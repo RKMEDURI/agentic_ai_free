@@ -292,6 +292,10 @@ async def expand_query_to_english(
 
 def build_chat_system_prompt(mode: str, language: str, course_title: str, has_context: bool) -> str:
     lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en"])
+    math_rule = (
+        "MATH & SYMBOLS: Write mathematical expressions in clean printable Unicode/plain format "
+        "(e.g., (745)₈ = (7 × 8²) + (4 × 8¹) + (5 × 8⁰) = 485₁₀, →, ×, ÷, ≤, ≥, ≠) instead of raw LaTeX ($...$)."
+    )
     if mode == "student":
         if has_context:
             return (
@@ -303,7 +307,8 @@ def build_chat_system_prompt(mode: str, language: str, course_title: str, has_co
                 "find it in the teacher's uploaded course materials and briefly suggest which topic/unit to check — "
                 "do NOT invent facts outside the source.\n"
                 "4. Format answers clearly with short headings, bullet points, worked examples, or tables when helpful.\n"
-                f"5. LANGUAGE: {lang_rule}"
+                f"5. {math_rule}\n"
+                f"6. LANGUAGE: {lang_rule}"
             )
         return (
             f"You are VidyaAI, an academic tutor for {course_title}. Currently no Google Drive source "
@@ -319,6 +324,7 @@ def build_chat_system_prompt(mode: str, language: str, course_title: str, has_co
         "assignments, rubrics, viva questions, and any other academic documents.\n"
         "Ground all course-specific facts in the provided Google Drive excerpts and cite filenames like [Unit-1.1.docx]. "
         "Use clean, print-ready Markdown with tables, headings, and numbered sections where appropriate.\n"
+        f"{math_rule}\n"
         f"LANGUAGE: {lang_rule}"
     )
 
@@ -371,6 +377,7 @@ def build_quiz_prompts(
         "- For `match`, format the question with Column A and Column B pairs and give the matched pairs in `answer`, `options: []`.\n"
         "- Distribute question types across the requested list.\n"
         "- Ensure every JSON string is properly escaped (no raw newlines inside strings).\n"
+        "- Do NOT emit raw LaTeX ($...$, \\times, \\rightarrow); use clean Unicode math like (745)₈ = (7 × 8²) = 485₁₀, →, ×.\n"
         f"- LANGUAGE: {lang_rule} (Keep JSON keys strictly in English!)"
     )
 
@@ -522,10 +529,16 @@ DOC_TYPE_TEMPLATES: dict[str, str] = {
         "Common Student Misconceptions, Key Takeaways/Summary, and Quick Board-Check Questions."
     ),
     "teaching_diary": (
-        "Create a structured Faculty Teaching Diary / Daily Lesson Log formatted as a crisp table and "
-        "narrative including: Date/Period placeholders, Unit & Topic, Prerequisites, Learning Outcomes, "
-        "Time-boxed Lesson Flow (Hook, Concept Delivery, Worked Example, Recap), Teaching Aids Used, "
-        "Blackboard/Slide Plan, Student Activity/Engagement, Homework/Follow-up, and Reflection/Remarks."
+        "Create a complete, accurate, print-ready Faculty Teaching Diary / Session Log strictly aligned "
+        "with the provided Syllabus, Timetable, and Working Calendar.\n"
+        "Include:\n"
+        "1. Header metadata (Course, Class/Level, Academic Term / Date Range, Total Valid Sessions, Excluded Holidays/OD Days).\n"
+        "2. Main Teaching Diary Table with columns: Session #, Date, Day, Period/Time, Unit & Topic (from Syllabus), "
+        "Teaching Method & Aids, Student Activity / Assignment, Status / Signature.\n"
+        "3. Brief Excluded Non-Working / Holiday / On-Duty (OD) Days summary table so faculty can verify no class was scheduled on those dates.\n"
+        "4. Unit-wise Completion Summary & Faculty Remarks / Reflection section.\n"
+        "CRITICAL: ONLY schedule classes on the exact valid working teaching dates listed in the schedule block; "
+        "NEVER place a class on a listed holiday, non-working day, or on-duty (OD) day."
     ),
     "curricular_plan": (
         "Create a complete Curricular / Lesson Plan featuring: Course Overview, Course Outcomes (COs), "
@@ -556,6 +569,7 @@ def build_document_prompts(
     language: str,
     course_title: str,
     context_block: str,
+    diary_schedule_block: str = "",
 ) -> list[dict[str, str]]:
     lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en"])
     template_guide = DOC_TYPE_TEMPLATES.get(doc_type, DOC_TYPE_TEMPLATES["custom"])
@@ -569,15 +583,25 @@ def build_document_prompts(
         "- Ground all factual content in the provided Google Drive course source excerpts.\n"
         "- Cite source filenames like [Unit-1.1.docx] where appropriate.\n"
         "- Output clean, polished, print-ready Markdown with clear headings, tables, and bullet points.\n"
+        "- MATH & FORMATTING: Do NOT emit raw LaTeX delimiters like $...$ or commands like \\times, \\rightarrow. "
+        "Use clean printable Unicode math (e.g., (745)₈ = (7 × 8²) + (4 × 8¹) + (5 × 8⁰) = 485₁₀, "
+        "(110101)₂ → 110 101 → (65)₈) so the document exports directly to Microsoft Word and PDF cleanly.\n"
         f"- LANGUAGE: {lang_rule}"
+    )
+
+    schedule_section = (
+        f"\n\nTEACHING DIARY SCHEDULE, TIMETABLE & EXCLUDED DAYS:\n{diary_schedule_block}\n"
+        if diary_schedule_block
+        else ""
     )
 
     user_prompt = (
         f"Requested Document Title: {title or f'{doc_label} — {topic or course_title}'}\n"
-        f"Topic / Unit Scope: {topic or 'All synced course materials'}\n"
+        f"Topic / Unit Scope: {topic or 'All selected course materials'}\n"
         f"Target Audience / Level: {audience_level or 'Undergraduate / Diploma students'}\n"
         f"Length / Duration / Scope: {duration_or_length or 'Standard comprehensive length'}\n"
         + (f"Specific Teacher Instructions: {extra_instructions}\n" if extra_instructions else "")
+        + schedule_section
         + "\nCOURSE SOURCE EXCERPTS:\n"
         + (context_block or "(No course files synced yet — generate a well-structured template on the requested topic.)")
     )

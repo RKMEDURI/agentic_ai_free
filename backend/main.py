@@ -13,12 +13,15 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .docx_export import markdown_to_docx_bytes
 from .drive_sync import build_folder_url, parse_drive_folder_ref, sync_drive_folder
 from .extractor import chunk_text, detect_unit_label, extract_text_from_bytes
+from .latex_utils import convert_latex_in_text
+from .schedule import build_teaching_calendar_summary
 from .llm import (
     LLMNotConfiguredError,
     PROVIDER_CONFIGS,
@@ -218,7 +221,30 @@ class DocumentGenRequest(BaseModel):
     extra_instructions: str = ""
     language: Literal["en", "te", "hi"] = "en"
     source_doc_ids: list[str] = Field(default_factory=list)
+    # Teaching Diary structured scheduling fields
+    syllabus_doc_ids: list[str] = Field(default_factory=list)
+    timetable_doc_ids: list[str] = Field(default_factory=list)
+    holiday_doc_ids: list[str] = Field(default_factory=list)
+    start_date: str = ""
+    end_date: str = ""
+    class_days: list[str] = Field(default_factory=list)
+    timetable_text: str = ""
+    non_working_days_text: str = ""
     save_to_library: bool = True
+
+
+class DocxExportRequest(BaseModel):
+    title: str = "VidyaAI Document"
+    markdown: str = ""
+
+
+class SchedulePreviewRequest(BaseModel):
+    start_date: str = ""
+    end_date: str = ""
+    class_days: list[str] = Field(default_factory=list)
+    timetable_text: str = ""
+    non_working_days_text: str = ""
+    holiday_doc_ids: list[str] = Field(default_factory=list)
 
 
 class TestLLMRequest(BaseModel):
@@ -567,10 +593,10 @@ async def api_generate_quiz(payload: QuizRequest) -> dict[str, Any]:
         groq_api_key=cfg["groq_api_key"],
         openrouter_api_key=cfg["openrouter_api_key"],
     )
-    chunks = retrieve_chunks(
+    chunks = _retrieve_balanced_chunks(
         query_str,
-        doc_ids=payload.source_doc_ids or None,
-        top_k=10,
+        payload.source_doc_ids,
+        top_k=max(10, len(payload.source_doc_ids) * 3),
         extra_keywords=extra_kw,
     )
     citations = unique_citations(chunks)
@@ -640,6 +666,82 @@ async def api_generate_quiz(payload: QuizRequest) -> dict[str, Any]:
     }
 
 
+def _merge_unique_ids(*lists: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for lst in lists:
+        for item in lst or []:
+            val = (item or "").strip()
+            if val and val not in seen:
+                seen.add(val)
+                out.append(val)
+    return out
+
+
+def _read_docs_text(doc_ids: list[str], max_per_doc: int = 5000) -> str:
+    blocks: list[str] = []
+    for did in doc_ids:
+        doc = get_document(did)
+        if not doc:
+            continue
+        txt = get_document_preview(did, max_chars=max_per_doc)
+        if txt.strip():
+            blocks.append(f"[{doc['name']}]\n{txt.strip()}")
+    return "\n\n---\n\n".join(blocks)
+
+
+def _retrieve_balanced_chunks(
+    query_str: str,
+    doc_ids: list[str],
+    top_k: int,
+    extra_keywords: str,
+) -> list[dict[str, Any]]:
+    """Retrieve evenly across multiple explicitly selected sources so no selected file is ignored."""
+    if not doc_ids or len(doc_ids) == 1:
+        return retrieve_chunks(
+            query_str,
+            doc_ids=doc_ids or None,
+            top_k=top_k,
+            extra_keywords=extra_keywords,
+        )
+    per_doc_k = max(2, min(5, (top_k + len(doc_ids) - 1) // len(doc_ids)))
+    combined: list[dict[str, Any]] = []
+    for did in doc_ids:
+        combined.extend(
+            retrieve_chunks(query_str, doc_ids=[did], top_k=per_doc_k, extra_keywords=extra_keywords)
+        )
+    return combined[: max(top_k, len(doc_ids) * 2)]
+
+
+@app.post("/api/schedule/preview")
+async def api_schedule_preview(payload: SchedulePreviewRequest) -> dict[str, Any]:
+    holiday_extra = _read_docs_text(payload.holiday_doc_ids, max_per_doc=6000) if payload.holiday_doc_ids else ""
+    combined_holidays = "\n".join(p for p in [payload.non_working_days_text, holiday_extra] if p.strip())
+    cal = build_teaching_calendar_summary(
+        start_date_str=payload.start_date,
+        end_date_str=payload.end_date,
+        timetable_text=payload.timetable_text,
+        class_days=payload.class_days,
+        non_working_text=combined_holidays,
+    )
+    return cal
+
+
+@app.post("/api/export/docx")
+async def api_export_docx(payload: DocxExportRequest) -> Response:
+    safe_title = (payload.title or "VidyaAI Document").strip()
+    slug = "".join(c if c.isalnum() or c in ("-", "_") else "-" for c in safe_title.lower()).strip("-") or "vidyaai-document"
+    docx_bytes = markdown_to_docx_bytes(safe_title, payload.markdown)
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={
+            "Content-Disposition": f'attachment; filename="{slug[:60]}.docx"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.post("/api/generate/document")
 async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
     cfg = _effective_provider_config()
@@ -666,14 +768,65 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         groq_api_key=cfg["groq_api_key"],
         openrouter_api_key=cfg["openrouter_api_key"],
     )
-    chunks = retrieve_chunks(
+
+    selected_ref_ids = _merge_unique_ids(payload.source_doc_ids, payload.syllabus_doc_ids)
+    chunks = _retrieve_balanced_chunks(
         query_str,
-        doc_ids=payload.source_doc_ids or None,
-        top_k=12,
+        selected_ref_ids,
+        top_k=14,
         extra_keywords=extra_kw,
     )
+    all_citation_ids = _merge_unique_ids(
+        selected_ref_ids,
+        payload.timetable_doc_ids,
+        payload.holiday_doc_ids,
+    )
     citations = unique_citations(chunks)
-    context_block = format_context_block(chunks, max_total_chars=14000)
+    cited_ids = {c["doc_id"] for c in citations}
+    for extra_id in all_citation_ids:
+        if extra_id not in cited_ids:
+            doc = get_document(extra_id)
+            if doc:
+                citations.append({
+                    "doc_id": extra_id,
+                    "name": doc["name"],
+                    "unit_label": doc.get("unit_label"),
+                    "source_url": doc.get("source_url"),
+                    "excerpt": "",
+                })
+                cited_ids.add(extra_id)
+
+    context_block = format_context_block(chunks, max_total_chars=15000)
+
+    # Structured Teaching Diary schedule assembly
+    diary_schedule_block = ""
+    if payload.doc_type == "teaching_diary":
+        parts: list[str] = []
+        if payload.syllabus_doc_ids:
+            syl_text = _read_docs_text(payload.syllabus_doc_ids, max_per_doc=6500)
+            if syl_text:
+                parts.append(f"### SYLLABUS SOURCES\n{syl_text}")
+
+        tt_file_text = _read_docs_text(payload.timetable_doc_ids, max_per_doc=4000) if payload.timetable_doc_ids else ""
+        if payload.timetable_text.strip() or tt_file_text:
+            tt_joined = "\n\n".join(p for p in [payload.timetable_text.strip(), tt_file_text] if p)
+            parts.append(f"### TIMETABLE\n{tt_joined}")
+
+        hol_file_text = _read_docs_text(payload.holiday_doc_ids, max_per_doc=4500) if payload.holiday_doc_ids else ""
+        combined_holidays = "\n".join(p for p in [payload.non_working_days_text.strip(), hol_file_text] if p)
+        cal = build_teaching_calendar_summary(
+            start_date_str=payload.start_date,
+            end_date_str=payload.end_date,
+            timetable_text="\n".join(p for p in [payload.timetable_text, tt_file_text] if p),
+            class_days=payload.class_days,
+            non_working_text=combined_holidays,
+        )
+        if cal["prompt_block"]:
+            parts.append(f"### COMPUTED WORKING CALENDAR\n{cal['prompt_block']}")
+        if hol_file_text or payload.non_working_days_text.strip():
+            raw_hol = "\n\n".join(p for p in [payload.non_working_days_text.strip(), hol_file_text] if p)
+            parts.append(f"### RAW HOLIDAYS / NON-WORKING / ON-DUTY NOTES\n{raw_hol}")
+        diary_schedule_block = "\n\n".join(parts)
 
     messages = build_document_prompts(
         doc_type=payload.doc_type,
@@ -686,8 +839,10 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         language=payload.language,
         course_title=course_title,
         context_block=context_block,
+        diary_schedule_block=diary_schedule_block,
     )
 
+    max_tokens = 5200 if payload.doc_type in ("teaching_diary", "curricular_plan") else 3800
     try:
         res = await generate_text(
             messages,
@@ -695,8 +850,8 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
             primary_model=cfg["model"],
             groq_api_key=cfg["groq_api_key"],
             openrouter_api_key=cfg["openrouter_api_key"],
-            temperature=0.4,
-            max_tokens=3600,
+            temperature=0.35,
+            max_tokens=max_tokens,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Document generation failed: {exc}") from exc
@@ -732,6 +887,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         "title": final_title,
         "doc_type": payload.doc_type,
         "markdown": res["text"],
+        "plain_markdown": convert_latex_in_text(res["text"]),
         "citations": citations,
         "provider": res["provider"],
         "model": res["model"],

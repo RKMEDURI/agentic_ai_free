@@ -213,10 +213,8 @@
                   </select>
                 </div>
                 <div class="form-group">
-                  <label for="quiz-source-filter" data-i18n="sourceScope">Source Scope</label>
-                  <select id="quiz-source-filter">
-                    <option value="" data-i18n="allSources">All course materials</option>
-                  </select>
+                  <span class="field-label" data-i18n="sourceScope">Sources (select one or more)</span>
+                  <div id="quiz-sources-picker" class="multi-picker"></div>
                 </div>
               </div>
 
@@ -287,7 +285,7 @@
                 </div>
               </div>
 
-              <div class="grid-3">
+              <div class="grid-2">
                 <div class="form-group">
                   <label for="studio-level" data-i18n="audienceLevel">Level / Class</label>
                   <input id="studio-level" type="text" placeholder="e.g., B.Tech / B.Sc 1st Year" />
@@ -296,11 +294,74 @@
                   <label for="studio-duration" data-i18n="durationLength">Duration / Length</label>
                   <input id="studio-duration" type="text" placeholder="e.g., 1 Hour / 4 Weeks / 2 Pages" />
                 </div>
+              </div>
+
+              <div class="form-group">
+                <span class="field-label" data-i18n="sourceScope">Reference Sources (select one or more)</span>
+                <div id="studio-sources-picker" class="multi-picker"></div>
+              </div>
+
+              <!-- Teaching Diary Dedicated Schedule Panel -->
+              <div id="diary-schedule-panel" class="diary-panel hidden">
+                <div class="diary-panel-head">
+                  <strong>Teaching Diary Schedule &amp; Calendar</strong>
+                  <span class="hint-text">Select syllabus, timetable, class days &amp; non-working / on-duty dates</span>
+                </div>
+
+                <div class="grid-2">
+                  <div class="form-group">
+                    <span class="field-label">Syllabus Source(s)</span>
+                    <div id="diary-syllabus-picker" class="multi-picker"></div>
+                  </div>
+                  <div class="form-group">
+                    <span class="field-label">Timetable Source(s) (optional)</span>
+                    <div id="diary-timetable-picker" class="multi-picker"></div>
+                  </div>
+                </div>
+
+                <div class="grid-2">
+                  <div class="form-group">
+                    <label for="diary-start-date">Term Start Date</label>
+                    <input id="diary-start-date" type="date" />
+                  </div>
+                  <div class="form-group">
+                    <label for="diary-end-date">Term End Date</label>
+                    <input id="diary-end-date" type="date" />
+                  </div>
+                </div>
+
                 <div class="form-group">
-                  <label for="studio-source-filter" data-i18n="sourceScope">Source Scope</label>
-                  <select id="studio-source-filter">
-                    <option value="" data-i18n="allSources">All course materials</option>
-                  </select>
+                  <span class="field-label">Class Days (per week)</span>
+                  <div class="chip-checkbox-group" id="diary-class-days">
+                    <label class="chip-check"><input type="checkbox" value="Mon" checked /><span>Mon</span></label>
+                    <label class="chip-check"><input type="checkbox" value="Tue" checked /><span>Tue</span></label>
+                    <label class="chip-check"><input type="checkbox" value="Wed" checked /><span>Wed</span></label>
+                    <label class="chip-check"><input type="checkbox" value="Thu" checked /><span>Thu</span></label>
+                    <label class="chip-check"><input type="checkbox" value="Fri" checked /><span>Fri</span></label>
+                    <label class="chip-check"><input type="checkbox" value="Sat" /><span>Sat</span></label>
+                    <label class="chip-check"><input type="checkbox" value="Sun" /><span>Sun</span></label>
+                  </div>
+                </div>
+
+                <div class="form-group">
+                  <label for="diary-timetable-text">Weekly Timetable Slots (optional)</label>
+                  <textarea id="diary-timetable-text" rows="2" placeholder="e.g., Mon: 1st hr (10:00–11:00)&#10;Wed: 3rd hr (12:00–1:00), Fri: Lab (2:00–4:00)"></textarea>
+                </div>
+
+                <div class="grid-2">
+                  <div class="form-group">
+                    <span class="field-label">Holiday / Calendar Source(s) (optional)</span>
+                    <div id="diary-holiday-picker" class="multi-picker"></div>
+                  </div>
+                  <div class="form-group">
+                    <label for="diary-nonworking-text">Non-Working / Holidays / On-Duty Days</label>
+                    <textarea id="diary-nonworking-text" rows="3" placeholder="One per line, e.g.&#10;2026-01-26 Republic Day&#10;2026-02-10 to 2026-02-12 Faculty Workshop (OD)"></textarea>
+                  </div>
+                </div>
+
+                <div class="diary-preview-row">
+                  <button id="diary-preview-btn" class="ghost-btn sm" type="button">Preview Working Days</button>
+                  <span id="diary-preview-result" class="hint-text"></span>
                 </div>
               </div>
 

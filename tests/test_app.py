@@ -266,3 +266,68 @@ def test_extract_message_text_variants():
     with pytest.raises(ValueError, match="empty"):
         parse_quiz_json("")
 
+
+def test_latex_conversion_user_examples():
+    from backend.latex_utils import convert_latex_in_text
+
+    ex1 = r"$(745)_8 = (7 \times 8^2) + (4 \times 8^1) + (5 \times 8^0) = 485_{10}$"
+    assert convert_latex_in_text(ex1) == "(745)₈ = (7 × 8²) + (4 × 8¹) + (5 × 8⁰) = 485₁₀"
+
+    ex2 = r"Binary to octal: $(110101)_2 \rightarrow 110\ 101 \rightarrow (65)_8$"
+    assert convert_latex_in_text(ex2) == "Binary to octal: (110101)₂ → 110 101 → (65)₈"
+
+    # Real currency should NOT be treated as LaTeX math
+    assert convert_latex_in_text("Cost is $5 and $10 total.") == "Cost is $5 and $10 total."
+
+
+def test_docx_export_endpoint_and_subscripts(client):
+    md = (
+        "# Teaching Notes\n\n"
+        "Example: $(745)_8 = (7 \\times 8^2) + (4 \\times 8^1) + (5 \\times 8^0) = 485_{10}$\n\n"
+        "Binary to octal: $(110101)_2 \\rightarrow 110\\ 101 \\rightarrow (65)_8$\n\n"
+        "| Base | Name |\n| --- | --- |\n| 2 | Binary |\n| 8 | Octal |"
+    )
+    resp = client.post("/api/export/docx", json={"title": "Number Systems", "markdown": md})
+    assert resp.status_code == 200
+    assert "wordprocessingml.document" in resp.headers["content-type"]
+
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+        xml = zf.read("word/document.xml").decode("utf-8")
+    assert 'w:val="subscript"' in xml
+    assert 'w:val="superscript"' in xml
+    assert "×" in xml
+    assert "→" in xml
+    assert "<w:tbl>" in xml
+
+
+def test_teaching_diary_schedule_skips_holidays_and_od(client):
+    resp = client.post(
+        "/api/schedule/preview",
+        json={
+            "start_date": "2026-01-26",
+            "end_date": "2026-02-02",
+            "class_days": ["Mon", "Wed", "Fri"],
+            "timetable_text": "Mon: 1st hr (10:00)\nWed: 2nd hr (11:00)\nFri: 3rd hr (12:00)",
+            "non_working_days_text": "2026-01-26 Republic Day\n2026-01-28 to 2026-01-30 Faculty Workshop (OD)",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    # Excluded dates: Jan 26 (Republic Day) + Jan 28, 29, 30 (3-day OD range) = 4; only Feb 2 (Mon) remains!
+    assert data["session_count"] == 1
+    assert data["sessions"][0]["date"] == "2026-02-02"
+    assert data["skipped_count"] == 4
+    assert any("Republic Day" in s["reason"] for s in data["skipped"])
+
+
+def test_balanced_multi_source_retrieval(client):
+    from backend.main import _retrieve_balanced_chunks
+
+    r1 = client.post("/api/sources/upload", files={"file": ("Unit-1.1.txt", b"Binary base 2 digits 0 and 1. " * 10, "text/plain")})
+    r2 = client.post("/api/sources/upload", files={"file": ("Unit-2.1.txt", b"Computer organization CPU and memory. " * 10, "text/plain")})
+    id1, id2 = r1.json()["document"]["id"], r2.json()["document"]["id"]
+    chunks = _retrieve_balanced_chunks("binary computer", [id1, id2], top_k=4, extra_keywords="")
+    found_docs = {c["doc_id"] for c in chunks}
+    assert id1 in found_docs and id2 in found_docs
+
+

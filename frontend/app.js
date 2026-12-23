@@ -19,6 +19,13 @@
     quizTimeLeft: 0,
     teacherPin: sessionStorage.getItem('vidya_pin') || '',
     deferredInstallPrompt: null,
+    pickers: {
+      quizSources: new Set(),
+      studioSources: new Set(),
+      diarySyllabus: new Set(),
+      diaryTimetable: new Set(),
+      diaryHolidays: new Set(),
+    },
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -67,6 +74,188 @@
     URL.revokeObjectURL(url);
   }
 
+  async function downloadWordDocx(title, markdown) {
+    try {
+      const resp = await fetch('/api/export/docx', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: title || 'VidyaAI Document', markdown: markdown || '' }),
+      });
+      if (!resp.ok) throw new Error(`Word export failed (${resp.status})`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${slugify(title)}.docx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Downloaded Word (.docx)!', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  /* ---------- LaTeX Math → Printable HTML & Unicode ---------- */
+  const LATEX_SYMBOLS = {
+    times: '×', div: '÷', cdot: '·', pm: '±', mp: '∓',
+    rightarrow: '→', to: '→', longrightarrow: '⟶',
+    leftarrow: '←', longleftarrow: '⟵', leftrightarrow: '↔',
+    Rightarrow: '⇒', Leftarrow: '⇐', Leftrightarrow: '⇔',
+    implies: '⇒', iff: '⇔',
+    leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠',
+    approx: '≈', equiv: '≡', sim: '∼', propto: '∝', infty: '∞',
+    degree: '°', circ: '°', sum: '∑', prod: '∏', int: '∫',
+    partial: '∂', nabla: '∇', forall: '∀', exists: '∃',
+    in: '∈', notin: '∉', subset: '⊂', subseteq: '⊆', supset: '⊃', supseteq: '⊇',
+    cup: '∪', cap: '∩', emptyset: '∅',
+    land: '∧', wedge: '∧', lor: '∨', vee: '∨', neg: '¬', lnot: '¬',
+    oplus: '⊕', otimes: '⊗', therefore: '∴', because: '∵',
+    ldots: '…', cdots: '⋯', dots: '…', angle: '∠', perp: '⊥', parallel: '∥',
+    alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε', varepsilon: 'ε',
+    theta: 'θ', lambda: 'λ', mu: 'μ', pi: 'π', rho: 'ρ', sigma: 'σ', tau: 'τ',
+    phi: 'φ', omega: 'ω', Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ',
+    Sigma: 'Σ', Phi: 'Φ', Omega: 'Ω', quad: '  ', qquad: '    ',
+  };
+  const SUB_MAP = { '0':'₀','1':'₁','2':'₂','3':'₃','4':'₄','5':'₅','6':'₆','7':'₇','8':'₈','9':'₉','+':'₊','-':'₋','=':'₌','(':'₍',')':'₎','a':'ₐ','e':'ₑ','i':'ᵢ','n':'ₙ','x':'ₓ' };
+  const SUP_MAP = { '0':'⁰','1':'¹','2':'²','3':'³','4':'⁴','5':'⁵','6':'⁶','7':'⁷','8':'⁸','9':'⁹','+':'⁺','-':'⁻','=':'⁼','(':'⁽',')':'⁾','n':'ⁿ','i':'ⁱ' };
+
+  function readBraced(str, pos) {
+    if (str[pos] !== '{') return ['', pos];
+    let depth = 0, i = pos;
+    while (i < str.length) {
+      if (str[i] === '{') depth++;
+      else if (str[i] === '}') {
+        depth--;
+        if (depth === 0) return [str.slice(pos + 1, i), i + 1];
+      }
+      i++;
+    }
+    return [str.slice(pos + 1), str.length];
+  }
+
+  function replaceLatexCommands(expr) {
+    let out = '';
+    let i = 0;
+    while (i < expr.length) {
+      if (expr[i] === '\\') {
+        const next = expr[i + 1];
+        if (next === ' ' || next === ';' || next === ':') { out += ' '; i += 2; continue; }
+        if (next === ',' || next === '!') { i += 2; continue; }
+        if (next && '{}%$_#&'.includes(next)) { out += next; i += 2; continue; }
+        const m = expr.slice(i).match(/^\\([a-zA-Z]+)/);
+        if (m) {
+          const cmd = m[1];
+          let j = i + m[0].length;
+          if (['text', 'mathrm', 'mathbf', 'mathit', 'textbf', 'textit', 'operatorname'].includes(cmd) && expr[j] === '{') {
+            const [inner, endPos] = readBraced(expr, j);
+            out += replaceLatexCommands(inner);
+            i = endPos; continue;
+          }
+          if (cmd === 'frac' && expr[j] === '{') {
+            const [num, afterNum] = readBraced(expr, j);
+            let k = afterNum;
+            while (expr[k] === ' ') k++;
+            const [den, afterDen] = expr[k] === '{' ? readBraced(expr, k) : ['', k];
+            out += `(${replaceLatexCommands(num)} / ${replaceLatexCommands(den)})`;
+            i = afterDen; continue;
+          }
+          if (cmd === 'sqrt' && expr[j] === '{') {
+            const [inner, endPos] = readBraced(expr, j);
+            out += `√(${replaceLatexCommands(inner)})`;
+            i = endPos; continue;
+          }
+          if (cmd === 'left' || cmd === 'right') { i = j; continue; }
+          if (Object.prototype.hasOwnProperty.call(LATEX_SYMBOLS, cmd)) {
+            out += LATEX_SYMBOLS[cmd];
+            i = j; continue;
+          }
+          out += cmd; i = j; continue;
+        }
+        i++; continue;
+      }
+      out += expr[i++];
+    }
+    return out;
+  }
+
+  function latexExprToHtml(expr, isBlock = false) {
+    const clean = replaceLatexCommands(expr);
+    let html = '';
+    let i = 0;
+    while (i < clean.length) {
+      const ch = clean[i];
+      if ((ch === '_' || ch === '^') && i + 1 < clean.length) {
+        const tag = ch === '_' ? 'sub' : 'sup';
+        let inner = '', nextIdx = i + 1;
+        if (clean[nextIdx] === '{') {
+          [inner, nextIdx] = readBraced(clean, nextIdx);
+        } else {
+          inner = clean[nextIdx++];
+        }
+        html += `<${tag}>${escHtml(inner.trim())}</${tag}>`;
+        i = nextIdx; continue;
+      }
+      if (ch === '{' || ch === '}') { i++; continue; }
+      html += escHtml(ch);
+      i++;
+    }
+    return isBlock ? `<span class="math-expr block">${html}</span>` : `<span class="math-expr">${html}</span>`;
+  }
+
+  function latexExprToPlain(expr) {
+    const clean = replaceLatexCommands(expr);
+    let out = '';
+    let i = 0;
+    while (i < clean.length) {
+      const ch = clean[i];
+      if ((ch === '_' || ch === '^') && i + 1 < clean.length) {
+        const map = ch === '_' ? SUB_MAP : SUP_MAP;
+        let inner = '', nextIdx = i + 1;
+        if (clean[nextIdx] === '{') {
+          [inner, nextIdx] = readBraced(clean, nextIdx);
+        } else {
+          inner = clean[nextIdx++];
+        }
+        const trimmed = inner.trim();
+        const mapped = Array.from(trimmed).every((c) => map[c])
+          ? Array.from(trimmed).map((c) => map[c]).join('')
+          : `${ch}${trimmed}`;
+        out += mapped;
+        i = nextIdx; continue;
+      }
+      if (ch === '{' || ch === '}') { i++; continue; }
+      out += ch; i++;
+    }
+    return out.replace(/[ \t]{2,}/g, ' ').trim();
+  }
+
+  const MATH_REGEX = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<!\\)(?<!\$)\$(?!\s)((?:[^$\n\\]|\\.)+?)(?<!\s)\$(?!\d)/g;
+
+  function convertLatexToPlain(raw) {
+    const s = String(raw ?? '');
+    if (!s.includes('$') && !s.includes('\\')) return s;
+    return s.replace(MATH_REGEX, (_m, g1, g2, g3, g4) => latexExprToPlain(g1 ?? g2 ?? g3 ?? g4 ?? ''));
+  }
+
+  function renderTextWithMath(raw) {
+    const s = String(raw ?? '');
+    if (!s.includes('$') && !s.includes('\\')) return escHtml(s);
+    let out = '';
+    let last = 0;
+    MATH_REGEX.lastIndex = 0;
+    let m;
+    while ((m = MATH_REGEX.exec(s)) !== null) {
+      if (m.index > last) out += escHtml(s.slice(last, m.index));
+      const isBlock = m[1] !== undefined || m[2] !== undefined;
+      out += latexExprToHtml(m[1] ?? m[2] ?? m[3] ?? m[4] ?? '', isBlock);
+      last = m.index + m[0].length;
+    }
+    if (last < s.length) out += escHtml(s.slice(last));
+    return out;
+  }
+
   async function apiFetch(path, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
     if (state.teacherPin) headers['X-Teacher-Pin'] = state.teacherPin;
@@ -93,15 +282,31 @@
 
   /* ---------- Safe Lightweight Markdown Renderer ---------- */
   function formatInline(raw) {
-    let s = escHtml(raw);
-    // Inline code
-    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    // Protect inline code spans and math blocks before escaping/formatting Markdown
+    const placeholders = [];
+    const stash = (html) => {
+      const id = `\u0000PH${placeholders.length}\u0000`;
+      placeholders.push(html);
+      return id;
+    };
+    let s = String(raw ?? '');
+    s = s.replace(/`([^`]+)`/g, (_m, c) => stash(`<code>${escHtml(c)}</code>`));
+    if (s.includes('$') || s.includes('\\')) {
+      MATH_REGEX.lastIndex = 0;
+      s = s.replace(MATH_REGEX, (_m, g1, g2, g3, g4) => {
+        const isBlock = g1 !== undefined || g2 !== undefined;
+        return stash(latexExprToHtml(g1 ?? g2 ?? g3 ?? g4 ?? '', isBlock));
+      });
+    }
+    s = escHtml(s);
     // Bold + italic
     s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
     // Inline source citations like [Unit-1.1.docx] or [CFOA-Syllabus.pdf]
     s = s.replace(/\[([^\]]+\.(?:docx|pdf|xlsx|csv|txt|md))\]/gi, '<span class="source-cite-inline">$1</span>');
+    // Restore stashed HTML
+    s = s.replace(/\u0000PH(\d+)\u0000/g, (_m, idx) => placeholders[Number(idx)] || '');
     return s;
   }
 
@@ -384,20 +589,99 @@
     }
   }
 
+  function renderMultiPicker(containerSel, pickerKey, emptyLabel) {
+    const container = $(containerSel);
+    if (!container) return;
+    const indexed = state.sources.filter((d) => d.status === 'indexed');
+    const validIds = new Set(indexed.map((d) => d.id));
+    const selected = state.pickers[pickerKey];
+    for (const id of Array.from(selected)) {
+      if (!validIds.has(id)) selected.delete(id);
+    }
+
+    const wasOpen = container.classList.contains('open');
+    const selectedDocs = indexed.filter((d) => selected.has(d.id));
+    const summaryText = selectedDocs.length === 0
+      ? (emptyLabel || t('allSources'))
+      : selectedDocs.length === 1
+        ? selectedDocs[0].name
+        : `${selectedDocs[0].name} + ${selectedDocs.length - 1} more`;
+
+    container.innerHTML = `
+      <button type="button" class="multi-picker-toggle" aria-expanded="${wasOpen ? 'true' : 'false'}">
+        <span class="multi-picker-label">${escHtml(summaryText)}</span>
+        ${selectedDocs.length ? `<span class="multi-picker-badge">${selectedDocs.length} selected</span>` : '<span class="hint-text">▾</span>'}
+      </button>
+      <div class="multi-picker-panel">
+        ${indexed.length ? `
+          <div class="multi-picker-actions">
+            <button type="button" data-mp-all="1">Select All</button>
+            <button type="button" data-mp-clear="1">Clear</button>
+          </div>
+          ${indexed.map((d) => {
+            const checked = selected.has(d.id) ? 'checked' : '';
+            const sub = d.unit_label && d.unit_label !== 'General' ? `${d.unit_label} · ${d.chunk_count || 0} passages` : `${d.chunk_count || 0} passages`;
+            return `
+              <label class="multi-picker-option">
+                <input type="checkbox" value="${escHtml(d.id)}" ${checked} />
+                <span>${escHtml(d.name)}<small>${escHtml(sub)}</small></span>
+              </label>
+            `;
+          }).join('')}
+        ` : `<span class="hint-text" style="padding:6px;">No indexed documents yet.</span>`}
+      </div>
+    `;
+    if (wasOpen) container.classList.add('open');
+
+    const toggle = container.querySelector('.multi-picker-toggle');
+    toggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willOpen = !container.classList.contains('open');
+      $$('.multi-picker.open').forEach((el) => {
+        if (el !== container) el.classList.remove('open');
+      });
+      container.classList.toggle('open', willOpen);
+      toggle.setAttribute('aria-expanded', String(willOpen));
+    });
+
+    container.querySelectorAll('.multi-picker-option input').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        if (cb.checked) selected.add(cb.value);
+        else selected.delete(cb.value);
+        renderMultiPicker(containerSel, pickerKey, emptyLabel);
+      });
+    });
+
+    container.querySelector('[data-mp-all]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      indexed.forEach((d) => selected.add(d.id));
+      renderMultiPicker(containerSel, pickerKey, emptyLabel);
+    });
+    container.querySelector('[data-mp-clear]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selected.clear();
+      renderMultiPicker(containerSel, pickerKey, emptyLabel);
+    });
+  }
+
   function populateSourceDropdowns() {
     const indexed = state.sources.filter((d) => d.status === 'indexed');
-    const optionsHtml = `<option value="">${escHtml(t('allSources'))}</option>` +
-      indexed.map((d) => {
-        const label = d.unit_label && d.unit_label !== 'General' ? `${d.unit_label} — ${d.name}` : d.name;
-        return `<option value="${escHtml(d.id)}">${escHtml(label)}</option>`;
-      }).join('');
-    ['#chat-source-filter', '#quiz-source-filter', '#studio-source-filter'].forEach((sel) => {
-      const el = $(sel);
-      if (!el) return;
-      const prev = el.value;
-      el.innerHTML = optionsHtml;
-      if (indexed.some((d) => d.id === prev)) el.value = prev;
-    });
+    const chatSel = $('#chat-source-filter');
+    if (chatSel) {
+      const prev = chatSel.value;
+      chatSel.innerHTML = `<option value="">${escHtml(t('allSources'))}</option>` +
+        indexed.map((d) => {
+          const label = d.unit_label && d.unit_label !== 'General' ? `${d.unit_label} — ${d.name}` : d.name;
+          return `<option value="${escHtml(d.id)}">${escHtml(label)}</option>`;
+        }).join('');
+      if (indexed.some((d) => d.id === prev)) chatSel.value = prev;
+    }
+
+    renderMultiPicker('#quiz-sources-picker', 'quizSources', t('allSources'));
+    renderMultiPicker('#studio-sources-picker', 'studioSources', t('allSources'));
+    renderMultiPicker('#diary-syllabus-picker', 'diarySyllabus', 'Select syllabus file(s)...');
+    renderMultiPicker('#diary-timetable-picker', 'diaryTimetable', 'Optional timetable file...');
+    renderMultiPicker('#diary-holiday-picker', 'diaryHolidays', 'Optional holiday list...');
   }
 
   function renderSourcesTable() {
@@ -701,7 +985,7 @@
     btn.textContent = t('generating');
 
     try {
-      const sourceId = $('#quiz-source-filter').value;
+      const sourceIds = Array.from(state.pickers.quizSources);
       const numQ = Math.min(30, Math.max(1, parseInt($('#quiz-count').value || '5', 10)));
       const data = await apiFetch('/api/generate/quiz', {
         method: 'POST',
@@ -714,7 +998,7 @@
           marks_per_question: Math.max(1, parseInt($('#quiz-marks').value || '1', 10)),
           language: state.lang,
           mode: state.mode,
-          source_doc_ids: sourceId ? [sourceId] : [],
+          source_doc_ids: sourceIds,
           custom_instructions: $('#quiz-instructions').value.trim(),
           save_to_library: true,
         }),
@@ -794,12 +1078,13 @@
       <div class="card">
         <div class="quiz-header-card">
           <div>
-            <h2 style="margin:0 0 4px;font-family:var(--font-display);">${escHtml(quiz.title)}</h2>
-            <p class="hint-text" style="margin:0;">${escHtml(quiz.subtitle || `${questions.length} questions · ${quiz.total_marks || questions.length} marks`)}</p>
-            ${quiz.instructions ? `<p style="margin:8px 0 0;font-size:0.86rem;color:var(--text-secondary);">${escHtml(quiz.instructions)}</p>` : ''}
+            <h2 style="margin:0 0 4px;font-family:var(--font-display);">${renderTextWithMath(quiz.title)}</h2>
+            <p class="hint-text" style="margin:0;">${renderTextWithMath(quiz.subtitle || `${questions.length} questions · ${quiz.total_marks || questions.length} marks`)}</p>
+            ${quiz.instructions ? `<p style="margin:8px 0 0;font-size:0.86rem;color:var(--text-secondary);">${renderTextWithMath(quiz.instructions)}</p>` : ''}
           </div>
           <div class="btn-row no-print" style="align-items:center;">
             ${state.quizTimerId ? '<span id="quiz-timer-badge" class="quiz-timer-badge">⏱</span>' : ''}
+            <button id="quiz-download-docx-btn" class="primary-btn sm" type="button">Word (.docx)</button>
             <button id="quiz-download-md-btn" class="ghost-btn sm" type="button">${escHtml(t('downloadMd'))}</button>
             <button id="quiz-print-paper-top" class="ghost-btn sm" type="button">${escHtml(t('printPaper'))}</button>
             <button id="quiz-back-btn" class="ghost-btn sm" type="button">${escHtml(t('newQuiz'))}</button>
@@ -830,7 +1115,7 @@
             return `
               <button type="button" class="${cls}" data-qid="${q.id}" data-opt="${escHtml(opt)}" ${state.quizSubmitted ? 'disabled' : ''}>
                 <span class="opt-letter">${String.fromCharCode(65 + idx)}</span>
-                <span>${escHtml(opt)}</span>
+                <span>${renderTextWithMath(opt)}</span>
               </button>
             `;
           }).join('')}</div>`;
@@ -840,8 +1125,8 @@
 
         const revealHtml = state.quizSubmitted ? `
           <div class="answer-reveal">
-            <strong>Answer:</strong> ${escHtml(q.answer)}
-            ${q.explanation ? `<div style="margin-top:4px;color:var(--text-secondary);">${escHtml(q.explanation)}</div>` : ''}
+            <strong>Answer:</strong> ${renderTextWithMath(q.answer)}
+            ${q.explanation ? `<div style="margin-top:4px;color:var(--text-secondary);">${renderTextWithMath(q.explanation)}</div>` : ''}
             ${q.source ? `<div style="margin-top:5px;"><span class="source-cite-inline">${escHtml(q.source)}</span></div>` : ''}
           </div>
         ` : '';
@@ -855,7 +1140,7 @@
               ${q.difficulty ? `<span class="meta-pill">${escHtml(q.difficulty)}</span>` : ''}
               ${q.bloom_level ? `<span class="meta-pill">${escHtml(q.bloom_level)}</span>` : ''}
             </div>
-            <p class="q-text">${escHtml(q.question).replace(/\n/g, '<br>')}</p>
+            <p class="q-text">${renderTextWithMath(q.question).replace(/\n/g, '<br>')}</p>
             ${inputHtml}
             ${revealHtml}
           </div>
@@ -892,8 +1177,11 @@
       $('#quiz-player-container').classList.add('hidden');
       $('#quiz-builder-panel').classList.remove('hidden');
     });
+    $('#quiz-download-docx-btn')?.addEventListener('click', () => {
+      downloadWordDocx(quiz.title, state.currentQuiz.markdown);
+    });
     $('#quiz-download-md-btn')?.addEventListener('click', () => {
-      downloadFile(`${slugify(quiz.title)}.md`, state.currentQuiz.markdown);
+      downloadFile(`${slugify(quiz.title)}.md`, convertLatexToPlain(state.currentQuiz.markdown));
     });
     const printWithoutAnswers = () => {
       document.body.classList.add('print-hide-answers');
@@ -916,6 +1204,37 @@
     return String(s || 'vidyaai-document').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'vidyaai';
   }
 
+  function getSelectedDiaryDays() {
+    return $$('#diary-class-days input:checked').map((i) => i.value);
+  }
+
+  async function handleDiaryPreview() {
+    const start = $('#diary-start-date').value;
+    const end = $('#diary-end-date').value;
+    const out = $('#diary-preview-result');
+    if (!start || !end) {
+      out.textContent = 'Select a start date and end date first.';
+      return;
+    }
+    out.textContent = 'Calculating working days...';
+    try {
+      const cal = await apiFetch('/api/schedule/preview', {
+        method: 'POST',
+        body: JSON.stringify({
+          start_date: start,
+          end_date: end,
+          class_days: getSelectedDiaryDays(),
+          timetable_text: $('#diary-timetable-text').value.trim(),
+          non_working_days_text: $('#diary-nonworking-text').value.trim(),
+          holiday_doc_ids: Array.from(state.pickers.diaryHolidays),
+        }),
+      });
+      out.textContent = `${cal.session_count} valid teaching sessions · ${cal.skipped_count} holiday/OD days skipped`;
+    } catch (err) {
+      out.textContent = err.message;
+    }
+  }
+
   /* ---------- Teacher Academic Studio ---------- */
   async function handleStudioSubmit(e) {
     e.preventDefault();
@@ -925,21 +1244,32 @@
     btn.textContent = t('generating');
 
     try {
-      const sourceId = $('#studio-source-filter').value;
+      const isDiary = state.studioDocType === 'teaching_diary';
+      const body = {
+        doc_type: state.studioDocType,
+        title: $('#studio-title').value.trim(),
+        topic: $('#studio-topic').value.trim(),
+        custom_type_label: $('#studio-custom-type').value.trim(),
+        audience_level: $('#studio-level').value.trim(),
+        duration_or_length: $('#studio-duration').value.trim(),
+        extra_instructions: $('#studio-instructions').value.trim(),
+        language: state.lang,
+        source_doc_ids: Array.from(state.pickers.studioSources),
+        save_to_library: true,
+      };
+      if (isDiary) {
+        body.syllabus_doc_ids = Array.from(state.pickers.diarySyllabus);
+        body.timetable_doc_ids = Array.from(state.pickers.diaryTimetable);
+        body.holiday_doc_ids = Array.from(state.pickers.diaryHolidays);
+        body.start_date = $('#diary-start-date').value;
+        body.end_date = $('#diary-end-date').value;
+        body.class_days = getSelectedDiaryDays();
+        body.timetable_text = $('#diary-timetable-text').value.trim();
+        body.non_working_days_text = $('#diary-nonworking-text').value.trim();
+      }
       const data = await apiFetch('/api/generate/document', {
         method: 'POST',
-        body: JSON.stringify({
-          doc_type: state.studioDocType,
-          title: $('#studio-title').value.trim(),
-          topic: $('#studio-topic').value.trim(),
-          custom_type_label: $('#studio-custom-type').value.trim(),
-          audience_level: $('#studio-level').value.trim(),
-          duration_or_length: $('#studio-duration').value.trim(),
-          extra_instructions: $('#studio-instructions').value.trim(),
-          language: state.lang,
-          source_doc_ids: sourceId ? [sourceId] : [],
-          save_to_library: true,
-        }),
+        body: JSON.stringify(body),
       });
       renderDocumentOutput('#studio-output-card', data.title, data.markdown, data.citations);
       showToast('Document generated & saved to library!', 'success');
@@ -957,11 +1287,12 @@
     card.innerHTML = `
       <div class="output-toolbar">
         <div>
-          <h2 style="margin:0;font-family:var(--font-display);font-size:1.1rem;">${escHtml(title)}</h2>
+          <h2 style="margin:0;font-family:var(--font-display);font-size:1.1rem;">${renderTextWithMath(title)}</h2>
         </div>
         <div class="btn-row no-print">
           <button class="ghost-btn sm" data-act="copy" type="button">${escHtml(t('copyBtn'))}</button>
           <button class="ghost-btn sm" data-act="speak" type="button">${escHtml(t('speakBtn'))}</button>
+          <button class="ghost-btn sm" data-act="docx" type="button">Word (.docx)</button>
           <button class="ghost-btn sm" data-act="md" type="button">${escHtml(t('downloadMd'))}</button>
           <button class="primary-btn sm" data-act="print" type="button">${escHtml(t('printAnswers').replace(' w/ Answers', '').replace('సమాధానాలతో ', '').replace('उत्तर सहित ', ''))}</button>
         </div>
@@ -975,11 +1306,12 @@
       ` : ''}
     `;
     card.querySelector('[data-act="copy"]').addEventListener('click', () => {
-      navigator.clipboard?.writeText(markdown);
-      showToast('Copied Markdown to clipboard', 'success');
+      navigator.clipboard?.writeText(convertLatexToPlain(markdown));
+      showToast('Copied formatted text to clipboard', 'success');
     });
-    card.querySelector('[data-act="speak"]').addEventListener('click', () => speakText(markdown));
-    card.querySelector('[data-act="md"]').addEventListener('click', () => downloadFile(`${slugify(title)}.md`, markdown));
+    card.querySelector('[data-act="speak"]').addEventListener('click', () => speakText(convertLatexToPlain(markdown)));
+    card.querySelector('[data-act="docx"]').addEventListener('click', () => downloadWordDocx(title, markdown));
+    card.querySelector('[data-act="md"]').addEventListener('click', () => downloadFile(`${slugify(title)}.md`, convertLatexToPlain(markdown)));
     card.querySelector('[data-act="print"]').addEventListener('click', () => window.print());
     card.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
@@ -1231,9 +1563,21 @@
         card.classList.add('active');
         state.studioDocType = card.dataset.docType;
         $('#custom-type-group').classList.toggle('hidden', state.studioDocType !== 'custom');
+        $('#diary-schedule-panel').classList.toggle('hidden', state.studioDocType !== 'teaching_diary');
       });
     });
+    $('#diary-preview-btn')?.addEventListener('click', handleDiaryPreview);
     $('#studio-form').addEventListener('submit', handleStudioSubmit);
+
+    // Close open multi-source pickers when clicking outside
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('.multi-picker')) {
+        $$('.multi-picker.open').forEach((el) => {
+          el.classList.remove('open');
+          el.querySelector('.multi-picker-toggle')?.setAttribute('aria-expanded', 'false');
+        });
+      }
+    });
 
     // Library filters
     $$('#library-filter-tabs .filter-pill').forEach((pill) => {

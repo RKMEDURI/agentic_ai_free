@@ -1419,6 +1419,179 @@ body[data-mode='student'] .teacher-only {
   }
 }
 
+/* ---- Multi-Source Picker ---- */
+.multi-picker {
+  position: relative;
+  width: 100%;
+}
+
+.multi-picker-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.88rem;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.multi-picker-toggle:hover,
+.multi-picker.open .multi-picker-toggle {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.multi-picker.open .multi-picker-toggle {
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.multi-picker-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.multi-picker-badge {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.multi-picker-panel {
+  display: none;
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 35;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-md);
+  padding: 8px;
+  max-height: 250px;
+  overflow-y: auto;
+}
+.multi-picker.open .multi-picker-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.multi-picker-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.multi-picker-actions button {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+.multi-picker-actions button:hover { text-decoration: underline; }
+
+.multi-picker-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+.multi-picker-option:hover { background: var(--bg-subtle); }
+.multi-picker-option input {
+  width: auto;
+  margin-top: 2px;
+  accent-color: var(--accent);
+}
+.multi-picker-option small {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+/* ---- Teaching Diary Panel ---- */
+.diary-panel {
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.diary-panel-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.diary-panel-head strong {
+  font-family: var(--font-display);
+  font-size: 0.94rem;
+  color: var(--accent);
+}
+
+input[type="date"] {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 0.88rem;
+  color: var(--text);
+}
+
+.diary-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* ---- Printable Math Formatting ---- */
+.math-expr {
+  font-family: 'Cambria Math', 'STIX Two Math', Georgia, var(--font-body);
+  font-size: 1.01em;
+  white-space: nowrap;
+}
+.math-expr.block {
+  display: block;
+  margin: 8px 0;
+  padding: 8px 12px;
+  background: var(--bg-subtle);
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+  white-space: normal;
+}
+.math-expr sub, .math-expr sup,
+.md-body sub, .md-body sup {
+  font-size: 0.74em;
+  line-height: 0;
+}
+
 /* ---- Clean Print Stylesheet (Question Paper / Answer Key / Teaching Notes) ---- */
 @media print {
   .sidebar, .topbar, .mobile-bottom-nav, .no-print,
