@@ -241,6 +241,9 @@
     $('#chat-input').placeholder = state.mode === 'teacher' ? t('chatPlaceholderTeacher') : t('chatPlaceholder');
     $('#mobile-mode-label').textContent = state.mode === 'teacher' ? t('modeTeacher') : t('modeStudent');
     $('#studio-lang-hint').textContent = `${t('outputLangHint')}: ${t('langName')}`;
+    $$('[data-msg-copy]').forEach((el) => { el.textContent = `⧉ ${t('copyBtn')}`; });
+    $$('[data-msg-speak]').forEach((el) => { el.textContent = `🔊 ${t('speakBtn')}`; });
+    populateSourceDropdowns();
     updateViewHeader();
     renderQuickPrompts();
     if (!state.chatHistory.length) renderChatEmptyState();
@@ -525,6 +528,7 @@
       const copyBtn = document.createElement('button');
       copyBtn.className = 'msg-action-btn';
       copyBtn.type = 'button';
+      copyBtn.dataset.msgCopy = '1';
       copyBtn.textContent = `⧉ ${t('copyBtn')}`;
       copyBtn.addEventListener('click', () => {
         navigator.clipboard?.writeText(content);
@@ -534,6 +538,7 @@
       const speakBtn = document.createElement('button');
       speakBtn.className = 'msg-action-btn';
       speakBtn.type = 'button';
+      speakBtn.dataset.msgSpeak = '1';
       speakBtn.textContent = `🔊 ${t('speakBtn')}`;
       speakBtn.addEventListener('click', () => speakText(content));
 
@@ -1201,7 +1206,9 @@
     const chatInput = $('#chat-input');
     chatInput.addEventListener('input', () => {
       chatInput.style.height = 'auto';
-      chatInput.style.height = `${Math.min(chatInput.scrollHeight, 140)}px`;
+      const next = Math.min(chatInput.scrollHeight, 140);
+      chatInput.style.height = `${next}px`;
+      chatInput.style.overflowY = chatInput.scrollHeight > 140 ? 'auto' : 'hidden';
     });
     chatInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
