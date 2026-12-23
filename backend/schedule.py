@@ -82,28 +82,47 @@ def parse_non_working_days(raw_text: str) -> dict[date, str]:
 
 
 def parse_class_days_from_timetable(timetable_text: str, selected_days: list[str] | None = None) -> dict[int, str]:
-    """Infer teaching weekdays and optional period details as {weekday_int: note}."""
-    day_notes: dict[int, str] = {}
-    for d in selected_days or []:
-        key = d.strip().lower()
-        if key in DAY_NAME_MAP:
-            day_notes[DAY_NAME_MAP[key]] = "Scheduled class"
+    """Infer teaching weekdays and optional period details as {weekday_int: note}.
 
+    When ``timetable_text`` contains explicit day rows (such as from an Excel timetable),
+    empty day rows (e.g. ``Monday`` or ``Thursday | | -``) are ignored, and the explicit
+    timetable days take precedence over default weekday checkboxes.
+    """
+    tt_days: dict[int, str] = {}
     if timetable_text:
         for line in re.split(r"[\n;]+", timetable_text):
             cleaned = line.strip()
             if not cleaned:
                 continue
+            # Split tabular rows like "Friday | CFOA - Practical | CFOA - Practical"
+            parts = [p.strip() for p in cleaned.split("|")]
+            head = parts[0]
             m = re.match(
                 r"^(mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b[:\s-]*(.*)$",
-                cleaned,
+                head,
                 re.IGNORECASE,
             )
-            if m:
-                wd = DAY_NAME_MAP[m.group(1).lower()]
-                note = m.group(2).strip() or "Scheduled class"
-                day_notes[wd] = f"{day_notes[wd]}; {note}" if (wd in day_notes and day_notes[wd] != "Scheduled class") else note
+            if not m:
+                continue
+            wd = DAY_NAME_MAP[m.group(1).lower()]
+            cell_values = []
+            if m.group(2).strip():
+                cell_values.append(m.group(2).strip())
+            cell_values.extend(p for p in parts[1:] if p and p.lower() not in ("-", "—", "none", "free", "nil", "n/a", "blank"))
+            if not cell_values:
+                # Bare weekday with no scheduled class — skip!
+                continue
+            note = " | ".join(cell_values)
+            tt_days[wd] = f"{tt_days[wd]}; {note}" if wd in tt_days else note
 
+    if tt_days:
+        return tt_days
+
+    day_notes: dict[int, str] = {}
+    for d in selected_days or []:
+        key = d.strip().lower()
+        if key in DAY_NAME_MAP:
+            day_notes[DAY_NAME_MAP[key]] = "Scheduled class"
     return day_notes
 
 

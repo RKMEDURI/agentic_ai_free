@@ -1225,6 +1225,7 @@
           end_date: end,
           class_days: getSelectedDiaryDays(),
           timetable_text: $('#diary-timetable-text').value.trim(),
+          timetable_doc_ids: Array.from(state.pickers.diaryTimetable),
           non_working_days_text: $('#diary-nonworking-text').value.trim(),
           holiday_doc_ids: Array.from(state.pickers.diaryHolidays),
         }),

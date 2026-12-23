@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -131,7 +132,7 @@ async def _call_provider(
     if json_mode and provider == "groq":
         payload["response_format"] = {"type": "json_object"}
 
-    timeout = httpx.Timeout(connect=15.0, read=90.0, write=15.0, pool=15.0)
+    timeout = httpx.Timeout(connect=12.0, read=42.0, write=15.0, pool=12.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(cfg["base_url"], headers=headers, json=payload)
 
@@ -172,6 +173,7 @@ async def generate_text(
     max_tokens: int = 2400,
     json_mode: bool = False,
     validator: Any | None = None,
+    total_budget_seconds: float = 75.0,
 ) -> dict[str, Any]:
     """Call the primary free LLM provider with automatic fallback across models/providers.
 
@@ -210,8 +212,12 @@ async def generate_text(
             "OPENROUTER_API_KEY on your server."
         )
 
+    deadline = time.monotonic() + total_budget_seconds
     last_error: Exception | None = None
     for provider, key, model in candidates:
+        if last_error is not None and time.monotonic() >= deadline:
+            logger.warning("LLM fallback time budget (%.0fs) exhausted.", total_budget_seconds)
+            break
         try:
             text = await _call_provider(
                 provider,

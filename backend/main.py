@@ -243,6 +243,7 @@ class SchedulePreviewRequest(BaseModel):
     end_date: str = ""
     class_days: list[str] = Field(default_factory=list)
     timetable_text: str = ""
+    timetable_doc_ids: list[str] = Field(default_factory=list)
     non_working_days_text: str = ""
     holiday_doc_ids: list[str] = Field(default_factory=list)
 
@@ -715,12 +716,14 @@ def _retrieve_balanced_chunks(
 
 @app.post("/api/schedule/preview")
 async def api_schedule_preview(payload: SchedulePreviewRequest) -> dict[str, Any]:
-    holiday_extra = _read_docs_text(payload.holiday_doc_ids, max_per_doc=6000) if payload.holiday_doc_ids else ""
+    tt_extra = _read_docs_text(payload.timetable_doc_ids, max_per_doc=4000) if payload.timetable_doc_ids else ""
+    combined_tt = "\n".join(p for p in [payload.timetable_text, tt_extra] if p.strip())
+    holiday_extra = _read_docs_text(payload.holiday_doc_ids, max_per_doc=5000) if payload.holiday_doc_ids else ""
     combined_holidays = "\n".join(p for p in [payload.non_working_days_text, holiday_extra] if p.strip())
     cal = build_teaching_calendar_summary(
         start_date_str=payload.start_date,
         end_date_str=payload.end_date,
-        timetable_text=payload.timetable_text,
+        timetable_text=combined_tt,
         class_days=payload.class_days,
         non_working_text=combined_holidays,
     )
@@ -769,15 +772,21 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         openrouter_api_key=cfg["openrouter_api_key"],
     )
 
-    selected_ref_ids = _merge_unique_ids(payload.source_doc_ids, payload.syllabus_doc_ids)
-    chunks = _retrieve_balanced_chunks(
-        query_str,
-        selected_ref_ids,
-        top_k=14,
-        extra_keywords=extra_kw,
+    is_diary = payload.doc_type == "teaching_diary"
+    # Avoid duplicating explicitly selected syllabus files in both context_block and syllabus section
+    ref_ids = (
+        [i for i in payload.source_doc_ids if i not in set(payload.syllabus_doc_ids)]
+        if (is_diary and payload.syllabus_doc_ids)
+        else _merge_unique_ids(payload.source_doc_ids, payload.syllabus_doc_ids)
+    )
+    chunks = (
+        _retrieve_balanced_chunks(query_str, ref_ids, top_k=6 if is_diary else 12, extra_keywords=extra_kw)
+        if (not is_diary or ref_ids or not payload.syllabus_doc_ids)
+        else []
     )
     all_citation_ids = _merge_unique_ids(
-        selected_ref_ids,
+        payload.source_doc_ids,
+        payload.syllabus_doc_ids,
         payload.timetable_doc_ids,
         payload.holiday_doc_ids,
     )
@@ -796,23 +805,23 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
                 })
                 cited_ids.add(extra_id)
 
-    context_block = format_context_block(chunks, max_total_chars=15000)
+    context_block = format_context_block(chunks, max_total_chars=6500 if is_diary else 12000)
 
     # Structured Teaching Diary schedule assembly
     diary_schedule_block = ""
-    if payload.doc_type == "teaching_diary":
+    if is_diary:
         parts: list[str] = []
         if payload.syllabus_doc_ids:
-            syl_text = _read_docs_text(payload.syllabus_doc_ids, max_per_doc=6500)
+            syl_text = _read_docs_text(payload.syllabus_doc_ids, max_per_doc=4800)
             if syl_text:
                 parts.append(f"### SYLLABUS SOURCES\n{syl_text}")
 
-        tt_file_text = _read_docs_text(payload.timetable_doc_ids, max_per_doc=4000) if payload.timetable_doc_ids else ""
+        tt_file_text = _read_docs_text(payload.timetable_doc_ids, max_per_doc=3000) if payload.timetable_doc_ids else ""
         if payload.timetable_text.strip() or tt_file_text:
             tt_joined = "\n\n".join(p for p in [payload.timetable_text.strip(), tt_file_text] if p)
             parts.append(f"### TIMETABLE\n{tt_joined}")
 
-        hol_file_text = _read_docs_text(payload.holiday_doc_ids, max_per_doc=4500) if payload.holiday_doc_ids else ""
+        hol_file_text = _read_docs_text(payload.holiday_doc_ids, max_per_doc=3000) if payload.holiday_doc_ids else ""
         combined_holidays = "\n".join(p for p in [payload.non_working_days_text.strip(), hol_file_text] if p)
         cal = build_teaching_calendar_summary(
             start_date_str=payload.start_date,
@@ -842,7 +851,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         diary_schedule_block=diary_schedule_block,
     )
 
-    max_tokens = 5200 if payload.doc_type in ("teaching_diary", "curricular_plan") else 3800
+    max_tokens = 3200 if payload.doc_type in ("teaching_diary", "curricular_plan") else 2800
     try:
         res = await generate_text(
             messages,
@@ -852,6 +861,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
             openrouter_api_key=cfg["openrouter_api_key"],
             temperature=0.35,
             max_tokens=max_tokens,
+            total_budget_seconds=75.0,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Document generation failed: {exc}") from exc

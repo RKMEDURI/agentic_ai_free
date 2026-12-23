@@ -331,3 +331,29 @@ def test_balanced_multi_source_retrieval(client):
     assert id1 in found_docs and id2 in found_docs
 
 
+def test_excel_timetable_skips_empty_days():
+    from backend.schedule import build_teaching_calendar_summary
+
+    tt = (
+        "Sheet: Semester 1\n"
+        "Day / Period | I | II | III | IV | V | VI\n"
+        "Timing | 12.40-13.25 | 13.25-14.10\n"
+        "Monday\n"
+        "Tuesday | CFOA - Theory\n"
+        "Wednesday | CFOA - Theory\n"
+        "Thursday\n"
+        "Friday | CFOA - Practical | CFOA - Practical\n"
+        "Saturday | CFOA - Theory"
+    )
+    cal = build_teaching_calendar_summary(
+        start_date_str="2026-01-05",  # Mon
+        end_date_str="2026-01-11",    # Sun
+        timetable_text=tt,
+        class_days=["Mon", "Tue", "Wed", "Thu", "Fri"],
+    )
+    days = [s["day"] for s in cal["sessions"]]
+    assert days == ["Tue", "Wed", "Fri", "Sat"]
+    assert "CFOA - Practical" in cal["sessions"][2]["slot"]
+
+
+
