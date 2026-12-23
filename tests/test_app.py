@@ -218,3 +218,51 @@ def test_openrouter_fallback_on_404(monkeypatch):
     assert res["model"] == "google/gemma-4-31b-it:free"
     assert attempted[0] == ("openrouter", "meta-llama/llama-3.3-70b-instruct:free")
     assert attempted[1] == ("openrouter", "google/gemma-4-31b-it:free")
+
+
+def test_quiz_validator_retries_on_empty_or_bad_json(monkeypatch):
+    import asyncio
+    from backend import llm
+
+    responses = {
+        "google/gemma-4-31b-it:free": "",
+        "google/gemma-4-26b-a4b-it:free": "Sorry, I cannot comply right now.",
+        "z-ai/glm-5.3:free": '[{"type":"mcq","question":"Base of binary?","options":["2","8","10","16"],"answer":"2"}]',
+    }
+    attempted = []
+
+    async def fake_call_provider(provider, api_key, model, messages, **kwargs):
+        attempted.append(model)
+        val = responses.get(model, "")
+        if not val:
+            raise RuntimeError(f"{model} returned empty content")
+        return val
+
+    monkeypatch.setattr(llm, "_call_provider", fake_call_provider)
+    res = asyncio.run(
+        llm.generate_text(
+            [{"role": "user", "content": "quiz"}],
+            primary_provider="openrouter",
+            primary_model="google/gemma-4-31b-it:free",
+            groq_api_key="",
+            openrouter_api_key="sk-or-test",
+            validator=lambda txt: llm.parse_quiz_json(txt, fallback_title="Binary Quiz"),
+        )
+    )
+    assert res["model"] == "z-ai/glm-5.3:free"
+    assert res["validated"]["questions"][0]["answer"] == "2"
+    assert len(attempted) == 3
+
+
+def test_extract_message_text_variants():
+    from backend.llm import _extract_message_text
+
+    assert _extract_message_text({"content": [{"type": "text", "text": "Hello"}]}) == "Hello"
+    assert _extract_message_text({"content": "<think>working..."}) == ""
+    assert (
+        _extract_message_text({"content": "", "reasoning": '{"questions":[{"question":"Q?"}]}'})
+        == '{"questions":[{"question":"Q?"}]}'
+    )
+    with pytest.raises(ValueError, match="empty"):
+        parse_quiz_json("")
+

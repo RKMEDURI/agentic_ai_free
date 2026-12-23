@@ -589,7 +589,8 @@ async def api_generate_quiz(payload: QuizRequest) -> dict[str, Any]:
         custom_instructions=payload.custom_instructions,
     )
 
-    max_tokens = min(6000, max(2000, payload.num_questions * 320))
+    fallback_title = f"{course_title} Quiz" + (f" — {payload.topic}" if payload.topic else "")
+    max_tokens = min(8000, max(3500, payload.num_questions * 500))
     try:
         res = await generate_text(
             messages,
@@ -600,11 +601,9 @@ async def api_generate_quiz(payload: QuizRequest) -> dict[str, Any]:
             temperature=0.35,
             max_tokens=max_tokens,
             json_mode=True,
+            validator=lambda txt: parse_quiz_json(txt, fallback_title=fallback_title),
         )
-        quiz = parse_quiz_json(
-            res["text"],
-            fallback_title=f"{course_title} Quiz" + (f" — {payload.topic}" if payload.topic else ""),
-        )
+        quiz = res["validated"]
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Quiz generation failed: {exc}") from exc
 

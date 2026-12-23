@@ -68,9 +68,39 @@ class LLMNotConfiguredError(RuntimeError):
 
 
 def _clean_model_output(text: str) -> str:
-    """Strip reasoning <think>...</think> blocks emitted by R1/Qwen3 models."""
+    """Strip reasoning <think>...</think> blocks (including unclosed trailing think tags)."""
     cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE)
+    # Remove any unclosed <think>... if no JSON object appears inside
+    if re.search(r"<think>", cleaned, re.IGNORECASE) and "{" not in cleaned.split("<think>")[-1]:
+        cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
     return cleaned.strip()
+
+
+def _extract_message_text(message: dict[str, Any]) -> str:
+    """Extract text from OpenAI/OpenRouter message content (string, parts list, or reasoning fallback)."""
+    raw_content = message.get("content")
+    text = ""
+    if isinstance(raw_content, str):
+        text = raw_content
+    elif isinstance(raw_content, list):
+        parts = []
+        for part in raw_content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and part.get("text"):
+                parts.append(str(part["text"]))
+        text = "\n".join(parts)
+
+    cleaned = _clean_model_output(text)
+    if cleaned:
+        return cleaned
+
+    # Some reasoning models put output in reasoning / reasoning_content when content is empty
+    for field in ("reasoning", "reasoning_content"):
+        r_val = message.get(field)
+        if isinstance(r_val, str) and "{" in r_val and "}" in r_val:
+            return _clean_model_output(r_val)
+    return ""
 
 
 async def _call_provider(
@@ -115,11 +145,20 @@ async def _call_provider(
         raise RuntimeError(f"{cfg['label']} error ({resp.status_code}): {detail}")
 
     data = resp.json()
+    if data.get("error"):
+        err_msg = data["error"].get("message") if isinstance(data["error"], dict) else str(data["error"])
+        raise RuntimeError(f"{cfg['label']} error: {err_msg}")
     choices = data.get("choices") or []
     if not choices:
-        raise RuntimeError(f"{cfg['label']} returned an empty response.")
-    content = choices[0].get("message", {}).get("content") or ""
-    return _clean_model_output(content)
+        raise RuntimeError(f"{cfg['label']} returned no choices.")
+    message = choices[0].get("message") or {}
+    finish_reason = choices[0].get("finish_reason") or ""
+    cleaned = _extract_message_text(message)
+    if not cleaned:
+        raise RuntimeError(
+            f"{cfg['label']} ({model}) returned empty content (finish_reason={finish_reason or 'unknown'})."
+        )
+    return cleaned
 
 
 async def generate_text(
@@ -132,8 +171,13 @@ async def generate_text(
     temperature: float = 0.35,
     max_tokens: int = 2400,
     json_mode: bool = False,
+    validator: Any | None = None,
 ) -> dict[str, Any]:
-    """Call the primary free LLM provider with automatic fallback to the secondary provider."""
+    """Call the primary free LLM provider with automatic fallback across models/providers.
+
+    If ``validator`` is provided (callable taking raw text), any exception raised by it
+    triggers automatic fallback to the next candidate model.
+    """
     candidates: list[tuple[str, str, str]] = []
     seen: set[tuple[str, str]] = set()
 
@@ -178,7 +222,10 @@ async def generate_text(
                 max_tokens=max_tokens,
                 json_mode=json_mode,
             )
-            return {"text": text, "provider": provider, "model": model}
+            result: dict[str, Any] = {"text": text, "provider": provider, "model": model}
+            if validator is not None:
+                result["validated"] = validator(text)
+            return result
         except Exception as exc:
             logger.warning("LLM provider %s (%s) failed: %s", provider, model, exc)
             # If Groq rejected json_mode on a particular model, retry once without it
@@ -193,7 +240,10 @@ async def generate_text(
                         max_tokens=max_tokens,
                         json_mode=False,
                     )
-                    return {"text": text, "provider": provider, "model": model}
+                    result = {"text": text, "provider": provider, "model": model}
+                    if validator is not None:
+                        result["validated"] = validator(text)
+                    return result
                 except Exception as retry_exc:
                     last_error = retry_exc
                     continue
@@ -344,26 +394,44 @@ def build_quiz_prompts(
 def parse_quiz_json(raw_text: str, fallback_title: str = "Generated Quiz") -> dict[str, Any]:
     """Robustly extract and normalize quiz JSON even if wrapped in prose or code fences."""
     cleaned = _clean_model_output(raw_text)
-    # Strip markdown ```json ... ``` fences
-    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, re.IGNORECASE)
-    candidate = fence_match.group(1).strip() if fence_match else cleaned
+    if not cleaned:
+        raise ValueError("Model returned an empty response while generating the quiz.")
 
-    # Narrow to outermost JSON object
-    start = candidate.find("{")
-    end = candidate.rfind("}")
-    if start != -1 and end > start:
-        candidate = candidate[start : end + 1]
+    # Strip markdown ```json ... ``` fences (pick the fence that contains JSON if multiple exist)
+    fence_matches = re.findall(r"```(?:json)?\s*([\s\S]*?)```", cleaned, re.IGNORECASE)
+    json_fences = [f.strip() for f in fence_matches if "{" in f or "[" in f]
+    candidate = json_fences[-1] if json_fences else cleaned
+
+    # Narrow to outermost JSON object or array (pick whichever opener appears first)
+    obj_start, obj_end = candidate.find("{"), candidate.rfind("}")
+    arr_start, arr_end = candidate.find("["), candidate.rfind("]")
+    has_obj = obj_start != -1 and obj_end > obj_start
+    has_arr = arr_start != -1 and arr_end > arr_start
+    if has_arr and (not has_obj or arr_start < obj_start):
+        candidate = candidate[arr_start : arr_end + 1]
+    elif has_obj:
+        candidate = candidate[obj_start : obj_end + 1]
+    else:
+        snippet = cleaned[:160].replace("\n", " ")
+        raise ValueError(f"Model did not return valid JSON (preview: {snippet!r}).")
 
     # Repair common LLM trailing commas before } or ]
     repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
 
-    parsed: dict[str, Any]
+    parsed_any: Any
     try:
-        parsed = json.loads(repaired)
+        parsed_any = json.loads(repaired, strict=False)
     except json.JSONDecodeError:
-        # Second attempt: remove control chars inside JSON
         sanitized = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", repaired)
-        parsed = json.loads(sanitized)
+        try:
+            parsed_any = json.loads(sanitized, strict=False)
+        except json.JSONDecodeError as exc:
+            snippet = sanitized[:160].replace("\n", " ")
+            raise ValueError(f"Malformed quiz JSON ({exc.msg}; preview: {snippet!r}).") from exc
+
+    parsed: dict[str, Any] = {"questions": parsed_any} if isinstance(parsed_any, list) else parsed_any
+    if not isinstance(parsed, dict):
+        raise ValueError("Quiz JSON root must be an object or array of questions.")
 
     questions = parsed.get("questions")
     if not isinstance(questions, list) or not questions:
