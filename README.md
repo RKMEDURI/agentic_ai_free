@@ -38,8 +38,8 @@ You can set `GROQ_API_KEY` / `OPENROUTER_API_KEY` as server environment variable
 ## Local Development
 
 ```bash
-git clone https://github.com/<your-username>/<your-repo>.git
-cd <your-repo>
+git clone https://github.com/RKMEDURI/agentic_ai_free.git
+cd agentic_ai_free
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env  # add GROQ_API_KEY or OPENROUTER_API_KEY (optional)
@@ -51,10 +51,9 @@ Open `http://localhost:8000`.
 ## Free Internet Hosting Options
 
 ### Option 1: Render (Free Web Service — One-Click Blueprint)
-1. Push this repo to GitHub.
-2. Go to [render.com](https://render.com) → **New → Blueprint** → select your repo (Render detects `render.yaml`).
-3. Add `GROQ_API_KEY` and/or `OPENROUTER_API_KEY` (and optionally `DEFAULT_DRIVE_FOLDER_ID`).
-4. Deploy — you get a live HTTPS URL that works on Web and Mobile!
+1. Click to deploy: [Deploy on Render](https://render.com/deploy?repo=https://github.com/RKMEDURI/agentic_ai_free) — or go to [render.com](https://render.com) → **New → Blueprint** → select `RKMEDURI/agentic_ai_free` (Render detects `render.yaml`).
+2. Add `GROQ_API_KEY` and/or `OPENROUTER_API_KEY` (and optionally `DEFAULT_DRIVE_FOLDER_ID`).
+3. Deploy — you get a live HTTPS URL that works on Web and Mobile!
 
 ### Option 2: Hugging Face Spaces (Free Docker Space)
 1. Create a new **Space** → SDK: **Docker** (Blank).

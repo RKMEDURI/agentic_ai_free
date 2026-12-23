@@ -80,7 +80,7 @@ async def _call_provider(
         "Content-Type": "application/json",
     }
     if provider == "openrouter":
-        headers["HTTP-Referer"] = "https://github.com/vidya-ai"
+        headers["HTTP-Referer"] = "https://github.com/RKMEDURI/agentic_ai_free"
         headers["X-Title"] = "VidyaAI Academic Agent"
 
     payload: dict[str, Any] = {
