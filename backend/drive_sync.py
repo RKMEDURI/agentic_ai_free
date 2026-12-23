@@ -65,13 +65,17 @@ class DriveEntry:
     is_folder: bool
     source_url: str
     size_bytes: int = 0
+    resource_key: str | None = None
 
 
-def parse_drive_folder_id(raw: str) -> str:
-    """Extract a Google Drive folder ID from a URL or validate a raw ID."""
+def parse_drive_folder_ref(raw: str) -> tuple[str, str | None]:
+    """Extract (folder_id, optional_resource_key) from a Google Drive URL or raw ID."""
     value = (raw or "").strip()
     if not value:
         raise ValueError("Please provide a Google Drive folder URL or ID.")
+
+    rk_match = re.search(r"[?&]resourcekey=([a-zA-Z0-9_-]+)", value, re.IGNORECASE)
+    resource_key = rk_match.group(1) if rk_match else None
 
     patterns = [
         r"/folders/([a-zA-Z0-9_-]{10,})",
@@ -81,12 +85,23 @@ def parse_drive_folder_id(raw: str) -> str:
     for pat in patterns:
         match = re.search(pat, value)
         if match:
-            return match.group(1)
+            return match.group(1), resource_key
 
     raise ValueError(
         "Could not find a valid Google Drive folder ID. "
         "Paste a link like https://drive.google.com/drive/folders/FOLDER_ID"
     )
+
+
+def parse_drive_folder_id(raw: str) -> str:
+    """Extract a Google Drive folder ID from a URL or validate a raw ID."""
+    folder_id, _ = parse_drive_folder_ref(raw)
+    return folder_id
+
+
+def build_folder_url(folder_id: str, resource_key: str | None = None) -> str:
+    base = f"https://drive.google.com/drive/folders/{folder_id}"
+    return f"{base}?resourcekey={resource_key}" if resource_key else base
 
 
 def _should_skip_filename(name: str) -> bool:
@@ -130,12 +145,18 @@ async def _list_folder_via_api(
     client: httpx.AsyncClient,
     folder_id: str,
     api_key: str,
+    resource_key: str | None = None,
 ) -> tuple[str, list[DriveEntry]]:
+    headers: dict[str, str] = {}
+    if resource_key:
+        headers["X-Goog-Drive-Resource-Keys"] = f"{folder_id}/{resource_key}"
+
     folder_name = "Google Drive Folder"
     try:
         meta_resp = await client.get(
             f"{DRIVE_API_BASE}/files/{folder_id}",
             params={"fields": "id,name,mimeType", "key": api_key, "supportsAllDrives": "true"},
+            headers=headers,
         )
         if meta_resp.status_code == 200:
             folder_name = meta_resp.json().get("name") or folder_name
@@ -147,7 +168,7 @@ async def _list_folder_via_api(
     while True:
         params: dict[str, str] = {
             "q": f"'{folder_id}' in parents and trashed = false",
-            "fields": "nextPageToken,files(id,name,mimeType,size,webViewLink)",
+            "fields": "nextPageToken,files(id,name,mimeType,size,webViewLink,resourceKey)",
             "pageSize": "100",
             "key": api_key,
             "supportsAllDrives": "true",
@@ -155,21 +176,27 @@ async def _list_folder_via_api(
         }
         if page_token:
             params["pageToken"] = page_token
-        resp = await client.get(f"{DRIVE_API_BASE}/files", params=params)
+        resp = await client.get(f"{DRIVE_API_BASE}/files", params=params, headers=headers)
         if resp.status_code != 200:
             raise RuntimeError(f"Drive API error ({resp.status_code}): {resp.text[:240]}")
         data = resp.json()
         for f in data.get("files", []):
             mime = f.get("mimeType") or "application/octet-stream"
             is_folder = mime == "application/vnd.google-apps.folder"
+            rk = f.get("resourceKey") or None
             entries.append(
                 DriveEntry(
                     file_id=f["id"],
                     name=f.get("name") or f["id"],
                     mime_type=mime,
                     is_folder=is_folder,
-                    source_url=f.get("webViewLink") or f"https://drive.google.com/file/d/{f['id']}/view",
+                    source_url=f.get("webViewLink") or (
+                        build_folder_url(f["id"], rk)
+                        if is_folder
+                        else f"https://drive.google.com/file/d/{f['id']}/view"
+                    ),
                     size_bytes=int(f.get("size") or 0),
+                    resource_key=rk,
                 )
             )
         page_token = data.get("nextPageToken")
@@ -182,24 +209,39 @@ async def _list_folder_via_api(
 async def _list_folder_public(
     client: httpx.AsyncClient,
     folder_id: str,
+    resource_key: str | None = None,
 ) -> tuple[str, list[DriveEntry]]:
-    url = f"https://drive.google.com/embeddedfolderview?id={folder_id}#list"
+    rk_qs = f"&resourcekey={resource_key}" if resource_key else ""
+    url = f"https://drive.google.com/embeddedfolderview?id={folder_id}{rk_qs}#list"
     resp = await client.get(url, headers={"User-Agent": USER_AGENT})
     if resp.status_code == 404:
         raise ValueError("Google Drive folder not found. Verify the URL/ID and sharing settings.")
     if resp.status_code in (401, 403):
         raise ValueError(
-            "This Google Drive folder is private. Set sharing to "
-            "'Anyone with the link → Viewer', add a Drive API key, or upload files directly."
+            "This Google Drive folder is private or requires a resourcekey parameter. "
+            "Copy the full share link from Google Drive ('Anyone with the link → Viewer'), "
+            "or upload files directly."
         )
     if resp.status_code != 200:
         raise RuntimeError(f"Could not read Drive folder (HTTP {resp.status_code}).")
 
     html = resp.text
-    if "ServiceLogin" in str(resp.url) or "accounts.google.com" in str(resp.url):
+    if (
+        "ServiceLogin" in str(resp.url)
+        or "accounts.google.com" in str(resp.url)
+        or "show-login-page" in html
+        or "show-storage-access" in html
+        or "too-many-login-redirects" in html
+    ):
+        hint = (
+            " This looks like an older Google Drive folder ID — paste the FULL share link "
+            "including `?resourcekey=...` (or sync a specific course subfolder inside it)."
+            if folder_id.startswith("0B") and not resource_key
+            else ""
+        )
         raise ValueError(
-            "Google Drive requires sign-in for this folder. Please change sharing to "
-            "'Anyone with the link → Viewer' in Google Drive, or upload files directly."
+            "Google Drive blocked public access to this folder. Make sure sharing is set to "
+            f"'Anyone with the link → Viewer'.{hint}"
         )
 
     soup = BeautifulSoup(html, "html.parser")
@@ -213,6 +255,8 @@ async def _list_folder_public(
             continue
         link_el = div.select_one("a[href]")
         href = link_el.get("href") if link_el else ""
+        rk_match = re.search(r"[?&]resourcekey=([a-zA-Z0-9_-]+)", href, re.IGNORECASE)
+        entry_rk = rk_match.group(1) if rk_match else None
         title_el = div.select_one(".flip-entry-title")
         title = title_el.get_text(strip=True) if title_el else file_id
         icon_el = div.select_one(".flip-entry-list-icon img, .flip-entry-thumb img")
@@ -221,7 +265,7 @@ async def _list_folder_public(
             icon_hint = f"{icon_el.get('alt', '')} {icon_el.get('src', '')}"
         mime_type, is_folder = _infer_mime_from_url_and_title(href, title, icon_hint)
         source_url = href or (
-            f"https://drive.google.com/drive/folders/{file_id}"
+            build_folder_url(file_id, entry_rk)
             if is_folder
             else f"https://drive.google.com/file/d/{file_id}/view"
         )
@@ -232,13 +276,14 @@ async def _list_folder_public(
                 mime_type=mime_type,
                 is_folder=is_folder,
                 source_url=source_url,
+                resource_key=entry_rk,
             )
         )
 
     if not entries and "flip-entries" not in html:
         raise ValueError(
             "Folder listing returned no readable entries. Ensure the folder is shared as "
-            "'Anyone with the link → Viewer' and contains supported documents."
+            "'Anyone with the link → Viewer' and copy the full URL (including `?resourcekey=...` if present)."
         )
 
     return folder_name, entries
@@ -248,12 +293,16 @@ async def _download_stream_capped(
     client: httpx.AsyncClient,
     url: str,
     params: dict[str, str] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> tuple[bytes, str]:
+    req_headers = {"User-Agent": USER_AGENT}
+    if headers:
+        req_headers.update(headers)
     async with client.stream(
         "GET",
         url,
         params=params,
-        headers={"User-Agent": USER_AGENT},
+        headers=req_headers,
         follow_redirects=True,
     ) as resp:
         if resp.status_code != 200:
@@ -279,6 +328,10 @@ async def _fetch_file_bytes(
 
     Returns (data, effective_filename, effective_mime).
     """
+    rk_headers: dict[str, str] = {}
+    if entry.resource_key:
+        rk_headers["X-Goog-Drive-Resource-Keys"] = f"{entry.file_id}/{entry.resource_key}"
+
     # Native Google Docs / Sheets / Slides
     if entry.mime_type in GOOGLE_EXPORT_MAP:
         export_tpl, export_mime, ext = GOOGLE_EXPORT_MAP[entry.mime_type]
@@ -288,9 +341,13 @@ async def _fetch_file_bytes(
                 client,
                 url,
                 params={"mimeType": export_mime, "key": api_key},
+                headers=rk_headers,
             )
         else:
             url = export_tpl.format(id=entry.file_id)
+            if entry.resource_key:
+                sep = "&" if "?" in url else "?"
+                url = f"{url}{sep}resourcekey={entry.resource_key}"
             data, _ = await _download_stream_capped(client, url)
         eff_name = entry.name if entry.name.lower().endswith(ext) else f"{entry.name}{ext}"
         return data, eff_name, export_mime
@@ -302,11 +359,13 @@ async def _fetch_file_bytes(
             client,
             url,
             params={"alt": "media", "key": api_key, "supportsAllDrives": "true"},
+            headers=rk_headers,
         )
         return data, entry.name, entry.mime_type or ctype
 
     # Public download URL
-    download_url = f"https://drive.google.com/uc?export=download&id={entry.file_id}"
+    rk_qs = f"&resourcekey={entry.resource_key}" if entry.resource_key else ""
+    download_url = f"https://drive.google.com/uc?export=download&id={entry.file_id}{rk_qs}"
     data, ctype = await _download_stream_capped(client, download_url)
 
     # Check if Google returned an HTML virus-scan warning page for a large file
@@ -318,7 +377,7 @@ async def _fetch_file_bytes(
         extra = f"&uuid={m_uuid.group(1)}" if m_uuid else ""
         alt_url = (
             f"https://drive.usercontent.google.com/download"
-            f"?id={entry.file_id}&export=download&confirm={confirm}{extra}"
+            f"?id={entry.file_id}&export=download&confirm={confirm}{extra}{rk_qs}"
         )
         data, ctype = await _download_stream_capped(client, alt_url)
 
@@ -335,16 +394,26 @@ async def _collect_entries(
     client: httpx.AsyncClient,
     folder_id: str,
     api_key: str | None,
+    resource_key: str | None = None,
     depth: int = 0,
 ) -> tuple[str, list[DriveEntry]]:
     if api_key:
         try:
-            folder_name, entries = await _list_folder_via_api(client, folder_id, api_key)
+            folder_name, entries = await _list_folder_via_api(client, folder_id, api_key, resource_key)
         except Exception as exc:
             logger.warning("Drive API v3 failed, falling back to public listing: %s", exc)
-            folder_name, entries = await _list_folder_public(client, folder_id)
+            folder_name, entries = await _list_folder_public(client, folder_id, resource_key)
+        else:
+            # Older 0B... folders may return empty list via API if resourcekey wasn't accepted
+            if not entries and depth == 0:
+                try:
+                    pub_name, pub_entries = await _list_folder_public(client, folder_id, resource_key)
+                    if pub_entries:
+                        folder_name, entries = pub_name, pub_entries
+                except Exception as pub_exc:
+                    logger.warning("Public fallback also failed: %s", pub_exc)
     else:
-        folder_name, entries = await _list_folder_public(client, folder_id)
+        folder_name, entries = await _list_folder_public(client, folder_id, resource_key)
 
     files: list[DriveEntry] = []
     for entry in entries:
@@ -352,7 +421,7 @@ async def _collect_entries(
             if depth < MAX_FOLDER_DEPTH and len(files) < MAX_FILES:
                 try:
                     _, sub_files = await _collect_entries(
-                        client, entry.file_id, api_key, depth + 1
+                        client, entry.file_id, api_key, entry.resource_key, depth + 1
                     )
                     files.extend(sub_files)
                 except Exception as exc:
@@ -370,12 +439,12 @@ async def sync_drive_folder(
     api_key: str | None = None,
 ) -> dict[str, Any]:
     """Fetch, extract, and chunk all supported files from a Google Drive folder."""
-    folder_id = parse_drive_folder_id(folder_url_or_id)
+    folder_id, resource_key = parse_drive_folder_ref(folder_url_or_id)
     timeout = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)
     semaphore = asyncio.Semaphore(4)
 
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        folder_name, entries = await _collect_entries(client, folder_id, api_key)
+        folder_name, entries = await _collect_entries(client, folder_id, api_key, resource_key)
 
         async def process_entry(entry: DriveEntry) -> dict[str, Any]:
             if _should_skip_filename(entry.name):
@@ -462,7 +531,7 @@ async def sync_drive_folder(
     return {
         "folder_id": folder_id,
         "folder_name": folder_name,
-        "folder_url": f"https://drive.google.com/drive/folders/{folder_id}",
+        "folder_url": build_folder_url(folder_id, resource_key),
         "total_found": len(docs),
         "indexed_count": indexed,
         "skipped_count": skipped,

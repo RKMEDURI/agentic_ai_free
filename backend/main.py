@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .drive_sync import parse_drive_folder_id, sync_drive_folder
+from .drive_sync import build_folder_url, parse_drive_folder_ref, sync_drive_folder
 from .extractor import chunk_text, detect_unit_label, extract_text_from_bytes
 from .llm import (
     LLMNotConfiguredError,
@@ -272,9 +272,9 @@ async def update_settings(
     if payload.drive_folder_url is not None:
         raw = payload.drive_folder_url.strip()
         if raw:
-            folder_id = parse_drive_folder_id(raw)
+            folder_id, resource_key = parse_drive_folder_ref(raw)
             set_setting("drive_folder_id", folder_id)
-            set_setting("drive_folder_url", f"https://drive.google.com/drive/folders/{folder_id}")
+            set_setting("drive_folder_url", build_folder_url(folder_id, resource_key))
         else:
             delete_setting("drive_folder_id")
             delete_setting("drive_folder_url")
@@ -359,6 +359,21 @@ async def api_sync_drive(
     except Exception as exc:
         logger.exception("Drive sync failed")
         raise HTTPException(status_code=502, detail=f"Google Drive sync failed: {exc}") from exc
+
+    if result["total_found"] == 0:
+        hint = (
+            " This looks like an older folder ID — paste the full share URL including ?resourcekey=..."
+            if result["folder_id"].startswith("0B") and "resourcekey=" not in raw_folder.lower()
+            else ""
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Found 0 readable files inside '{result['folder_name']}'. "
+                "Verify the folder is shared as 'Anyone with the link → Viewer', contains supported "
+                f"documents (or pick a specific course subfolder).{hint}"
+            ),
+        )
 
     replace_drive_documents(result["folder_id"], result["documents"])
     now = datetime.now(timezone.utc).isoformat()

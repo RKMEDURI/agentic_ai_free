@@ -361,11 +361,14 @@
       : t('noSourceYet');
     $('#source-status-meta').textContent = `${stats.indexed_documents} docs · ${stats.total_chunks} passages`;
 
-    const hasKey = state.config.groq_configured || state.config.openrouter_configured;
-    const provLabel = state.config.llm_provider === 'openrouter' ? 'OpenRouter' : 'Groq';
-    $('#llm-status-meta').textContent = hasKey
-      ? `${provLabel} · Ready`
-      : `${provLabel} · Key not set`;
+    const hasGroq = Boolean(state.config.groq_configured);
+    const hasOR = Boolean(state.config.openrouter_configured);
+    const primary = state.config.llm_provider === 'openrouter' ? 'OpenRouter' : 'Groq';
+    let llmLabel = `${primary} · Key not set`;
+    if (hasGroq && hasOR) llmLabel = `${primary} · Ready (+fallback)`;
+    else if (hasGroq) llmLabel = 'Groq · Ready';
+    else if (hasOR) llmLabel = 'OpenRouter · Ready';
+    $('#llm-status-meta').textContent = llmLabel;
   }
 
   async function loadSources() {

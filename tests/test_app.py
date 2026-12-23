@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import storage
-from backend.drive_sync import parse_drive_folder_id
+from backend.drive_sync import build_folder_url, parse_drive_folder_id, parse_drive_folder_ref
 from backend.extractor import chunk_text, detect_unit_label, extract_text_from_bytes
 from backend.llm import build_chat_system_prompt, parse_quiz_json, quiz_to_markdown
 from backend.main import app
@@ -53,6 +53,14 @@ def test_parse_drive_folder_id_formats():
     assert parse_drive_folder_id("1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4") == "1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4"
     with pytest.raises(ValueError):
         parse_drive_folder_id("https://example.com/not-a-drive-folder")
+
+
+def test_parse_drive_folder_ref_resourcekey():
+    url = "https://drive.google.com/drive/folders/0ByzVvtv0dZ91fmNQZDFrUGRLTjdlaml0TUE5SzdmSklUMUJ1OXI4aENFNmxXelYxYVdjaW8?resourcekey=0-CQFhkz6IjnA7WJrfInDeMw"
+    fid, rk = parse_drive_folder_ref(url)
+    assert fid == "0ByzVvtv0dZ91fmNQZDFrUGRLTjdlaml0TUE5SzdmSklUMUJ1OXI4aENFNmxXelYxYVdjaW8"
+    assert rk == "0-CQFhkz6IjnA7WJrfInDeMw"
+    assert build_folder_url(fid, rk) == url
 
 
 def test_detect_unit_label():
