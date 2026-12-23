@@ -289,7 +289,8 @@ async def expand_query_to_english(
             groq_api_key=groq_api_key,
             openrouter_api_key=openrouter_api_key,
             temperature=0.0,
-            max_tokens=80,
+            max_tokens=300,
+            total_budget_seconds=20.0,
         )
         return res["text"].replace(",", " ").strip()[:200]
     except Exception:

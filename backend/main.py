@@ -359,7 +359,7 @@ async def test_llm_connection(
             groq_api_key=groq_key if provider == "groq" else "",
             openrouter_api_key=or_key if provider == "openrouter" else "",
             temperature=0.0,
-            max_tokens=30,
+            max_tokens=512,
         )
         return {"ok": True, "provider": res["provider"], "model": res["model"], "reply": res["text"]}
     except Exception as exc:
