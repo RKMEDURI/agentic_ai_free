@@ -1,0 +1,787 @@
+"""FastAPI application entry point for VidyaAI (Web + Mobile PWA + Academic Agent API)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from .drive_sync import parse_drive_folder_id, sync_drive_folder
+from .extractor import chunk_text, detect_unit_label, extract_text_from_bytes
+from .llm import (
+    LLMNotConfiguredError,
+    PROVIDER_CONFIGS,
+    build_chat_system_prompt,
+    build_document_prompts,
+    build_offline_grounded_reply,
+    build_quiz_prompts,
+    expand_query_to_english,
+    generate_text,
+    parse_quiz_json,
+    quiz_to_markdown,
+)
+from .rag import format_context_block, retrieve_chunks, unique_citations
+from .storage import (
+    delete_artifact,
+    delete_document,
+    delete_setting,
+    get_artifact,
+    get_corpus_stats,
+    get_document,
+    get_document_preview,
+    get_setting,
+    init_db,
+    list_artifacts,
+    list_documents,
+    replace_drive_documents,
+    save_artifact,
+    set_setting,
+    upsert_uploaded_document,
+)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
+
+def _effective_key(setting_name: str, env_name: str) -> tuple[str, str]:
+    """Return (key_value, source) prioritizing Settings override then env var."""
+    stored = (get_setting(setting_name) or "").strip()
+    if stored:
+        return stored, "settings"
+    env_val = (os.environ.get(env_name) or "").strip()
+    if env_val:
+        return env_val, "env"
+    return "", "none"
+
+
+def _effective_provider_config() -> dict[str, str]:
+    provider = (get_setting("llm_provider") or os.environ.get("LLM_PROVIDER") or "groq").strip().lower()
+    if provider not in PROVIDER_CONFIGS:
+        provider = "groq"
+    model = (get_setting("llm_model") or os.environ.get("LLM_MODEL") or "").strip()
+    if not model:
+        model = PROVIDER_CONFIGS[provider]["default_model"]
+    groq_key, groq_src = _effective_key("groq_api_key", "GROQ_API_KEY")
+    or_key, or_src = _effective_key("openrouter_api_key", "OPENROUTER_API_KEY")
+    drive_key, drive_src = _effective_key("drive_api_key", "GOOGLE_DRIVE_API_KEY")
+    return {
+        "provider": provider,
+        "model": model,
+        "groq_api_key": groq_key,
+        "groq_key_source": groq_src,
+        "openrouter_api_key": or_key,
+        "openrouter_key_source": or_src,
+        "drive_api_key": drive_key,
+        "drive_key_source": drive_src,
+    }
+
+
+def _hash_pin(pin: str) -> str:
+    return hashlib.sha256(f"vidyaai-pin:{pin}".encode("utf-8")).hexdigest()
+
+
+def _verify_teacher_pin(pin_header: str | None) -> None:
+    """Enforce optional Teacher Settings PIN only when a teacher explicitly enables one."""
+    stored_hash = get_setting("teacher_pin_hash")
+    if not stored_hash:
+        return
+    if not pin_header or _hash_pin(pin_header.strip()) != stored_hash:
+        raise HTTPException(
+            status_code=403,
+            detail="Teacher Settings PIN required or incorrect.",
+        )
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    # Optional zero-touch auto-sync when DEFAULT_DRIVE_FOLDER_ID env var is configured
+    default_folder = (os.environ.get("DEFAULT_DRIVE_FOLDER_ID") or "").strip()
+    stats = get_corpus_stats()
+    if default_folder and stats["indexed_documents"] == 0:
+        logger.info("Auto-syncing DEFAULT_DRIVE_FOLDER_ID on startup...")
+        try:
+            cfg = _effective_provider_config()
+            result = await sync_drive_folder(default_folder, api_key=cfg["drive_api_key"] or None)
+            replace_drive_documents(result["folder_id"], result["documents"])
+            set_setting("drive_folder_id", result["folder_id"])
+            set_setting("drive_folder_url", result["folder_url"])
+            set_setting("drive_folder_name", result["folder_name"])
+            set_setting("drive_last_synced", datetime.now(timezone.utc).isoformat())
+            if not get_setting("course_title"):
+                set_setting("course_title", result["folder_name"])
+            logger.info(
+                "Startup Drive sync complete: %d indexed, %d chunks",
+                result["indexed_count"],
+                result["total_chunks"],
+            )
+        except Exception as exc:
+            logger.warning("Startup Drive auto-sync skipped: %s", exc)
+    yield
+
+
+app = FastAPI(
+    title="VidyaAI — Academic Study & Teaching Agent",
+    description=(
+        "Multilingual (English, Telugu, Hindi) Teacher & Student AI agent powered by "
+        "Google Drive course materials and free Groq / OpenRouter models."
+    ),
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ---- Request Schemas ----
+
+class SettingsUpdate(BaseModel):
+    course_title: str | None = None
+    drive_folder_url: str | None = None
+    llm_provider: Literal["groq", "openrouter"] | None = None
+    llm_model: str | None = None
+    groq_api_key: str | None = None
+    openrouter_api_key: str | None = None
+    drive_api_key: str | None = None
+    clear_groq_key: bool = False
+    clear_openrouter_key: bool = False
+    clear_drive_key: bool = False
+    teacher_pin: str | None = None
+    clear_teacher_pin: bool = False
+
+
+class DriveSyncRequest(BaseModel):
+    folder_url: str | None = None
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class ChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    mode: Literal["student", "teacher"] = "student"
+    language: Literal["en", "te", "hi"] = "en"
+    source_doc_ids: list[str] = Field(default_factory=list)
+    history: list[ChatMessage] = Field(default_factory=list)
+
+
+class QuizRequest(BaseModel):
+    topic: str = ""
+    question_types: list[str] = Field(default_factory=lambda: ["mcq"])
+    num_questions: int = Field(default=5, ge=1, le=30)
+    difficulty: Literal["easy", "medium", "hard", "mixed"] = "medium"
+    bloom_level: str = "Mixed"
+    marks_per_question: int = Field(default=1, ge=1, le=20)
+    language: Literal["en", "te", "hi"] = "en"
+    mode: Literal["student", "teacher"] = "student"
+    source_doc_ids: list[str] = Field(default_factory=list)
+    custom_instructions: str = ""
+    save_to_library: bool = True
+
+
+class DocumentGenRequest(BaseModel):
+    doc_type: Literal[
+        "qa_bank",
+        "teaching_notes",
+        "teaching_diary",
+        "curricular_plan",
+        "assignment",
+        "custom",
+    ] = "teaching_notes"
+    title: str = ""
+    topic: str = ""
+    custom_type_label: str = ""
+    duration_or_length: str = ""
+    audience_level: str = ""
+    extra_instructions: str = ""
+    language: Literal["en", "te", "hi"] = "en"
+    source_doc_ids: list[str] = Field(default_factory=list)
+    save_to_library: bool = True
+
+
+class TestLLMRequest(BaseModel):
+    provider: Literal["groq", "openrouter"] | None = None
+    model: str | None = None
+    api_key: str | None = None
+
+
+# ---- Health & Config ----
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    stats = get_corpus_stats()
+    return {"status": "ok", "stats": stats}
+
+
+@app.get("/api/config")
+async def get_config() -> dict[str, Any]:
+    cfg = _effective_provider_config()
+    stats = get_corpus_stats()
+    return {
+        "course_title": get_setting("course_title") or "VidyaAI Course Hub",
+        "drive_folder_id": get_setting("drive_folder_id") or "",
+        "drive_folder_url": get_setting("drive_folder_url") or "",
+        "drive_folder_name": get_setting("drive_folder_name") or "",
+        "drive_last_synced": get_setting("drive_last_synced") or "",
+        "llm_provider": cfg["provider"],
+        "llm_model": cfg["model"],
+        "providers": PROVIDER_CONFIGS,
+        "groq_configured": bool(cfg["groq_api_key"]),
+        "groq_key_source": cfg["groq_key_source"],
+        "openrouter_configured": bool(cfg["openrouter_api_key"]),
+        "openrouter_key_source": cfg["openrouter_key_source"],
+        "drive_api_key_configured": bool(cfg["drive_api_key"]),
+        "drive_api_key_source": cfg["drive_key_source"],
+        "teacher_pin_enabled": bool(get_setting("teacher_pin_hash")),
+        "stats": stats,
+    }
+
+
+@app.put("/api/settings")
+async def update_settings(
+    payload: SettingsUpdate,
+    x_teacher_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_teacher_pin(x_teacher_pin)
+
+    if payload.course_title is not None:
+        set_setting("course_title", payload.course_title.strip() or "VidyaAI Course Hub")
+
+    if payload.drive_folder_url is not None:
+        raw = payload.drive_folder_url.strip()
+        if raw:
+            folder_id = parse_drive_folder_id(raw)
+            set_setting("drive_folder_id", folder_id)
+            set_setting("drive_folder_url", f"https://drive.google.com/drive/folders/{folder_id}")
+        else:
+            delete_setting("drive_folder_id")
+            delete_setting("drive_folder_url")
+            delete_setting("drive_folder_name")
+
+    if payload.llm_provider is not None:
+        set_setting("llm_provider", payload.llm_provider)
+
+    if payload.llm_model is not None:
+        if payload.llm_model.strip():
+            set_setting("llm_model", payload.llm_model.strip())
+        else:
+            delete_setting("llm_model")
+
+    if payload.clear_groq_key:
+        delete_setting("groq_api_key")
+    elif payload.groq_api_key and payload.groq_api_key.strip():
+        set_setting("groq_api_key", payload.groq_api_key.strip())
+
+    if payload.clear_openrouter_key:
+        delete_setting("openrouter_api_key")
+    elif payload.openrouter_api_key and payload.openrouter_api_key.strip():
+        set_setting("openrouter_api_key", payload.openrouter_api_key.strip())
+
+    if payload.clear_drive_key:
+        delete_setting("drive_api_key")
+    elif payload.drive_api_key and payload.drive_api_key.strip():
+        set_setting("drive_api_key", payload.drive_api_key.strip())
+
+    if payload.clear_teacher_pin:
+        delete_setting("teacher_pin_hash")
+    elif payload.teacher_pin and payload.teacher_pin.strip():
+        set_setting("teacher_pin_hash", _hash_pin(payload.teacher_pin.strip()))
+
+    return await get_config()
+
+
+@app.post("/api/settings/test-llm")
+async def test_llm_connection(
+    payload: TestLLMRequest,
+    x_teacher_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_teacher_pin(x_teacher_pin)
+    cfg = _effective_provider_config()
+    provider = payload.provider or cfg["provider"]
+    model = (payload.model or cfg["model"] or PROVIDER_CONFIGS[provider]["default_model"]).strip()
+    groq_key = payload.api_key.strip() if (payload.api_key and provider == "groq") else cfg["groq_api_key"]
+    or_key = payload.api_key.strip() if (payload.api_key and provider == "openrouter") else cfg["openrouter_api_key"]
+
+    try:
+        res = await generate_text(
+            [{"role": "user", "content": "Reply with exactly: VidyaAI connection OK"}],
+            primary_provider=provider,
+            primary_model=model,
+            groq_api_key=groq_key if provider == "groq" else "",
+            openrouter_api_key=or_key if provider == "openrouter" else "",
+            temperature=0.0,
+            max_tokens=30,
+        )
+        return {"ok": True, "provider": res["provider"], "model": res["model"], "reply": res["text"]}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# ---- Google Drive Sync & Sources ----
+
+@app.post("/api/drive/sync")
+async def api_sync_drive(
+    payload: DriveSyncRequest,
+    x_teacher_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_teacher_pin(x_teacher_pin)
+    raw_folder = (payload.folder_url or get_setting("drive_folder_url") or get_setting("drive_folder_id") or "").strip()
+    if not raw_folder:
+        raise HTTPException(status_code=400, detail="Please enter a Google Drive folder URL or ID first.")
+
+    cfg = _effective_provider_config()
+    try:
+        result = await sync_drive_folder(raw_folder, api_key=cfg["drive_api_key"] or None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Drive sync failed")
+        raise HTTPException(status_code=502, detail=f"Google Drive sync failed: {exc}") from exc
+
+    replace_drive_documents(result["folder_id"], result["documents"])
+    now = datetime.now(timezone.utc).isoformat()
+    set_setting("drive_folder_id", result["folder_id"])
+    set_setting("drive_folder_url", result["folder_url"])
+    set_setting("drive_folder_name", result["folder_name"])
+    set_setting("drive_last_synced", now)
+    if result["folder_name"] and get_setting("course_title") in (None, "", "VidyaAI Course Hub"):
+        set_setting("course_title", result["folder_name"])
+
+    summary_docs = [
+        {k: v for k, v in d.items() if k != "chunks"} | {"chunk_count": len(d["chunks"])}
+        for d in result["documents"]
+    ]
+    return {
+        "folder_id": result["folder_id"],
+        "folder_name": result["folder_name"],
+        "folder_url": result["folder_url"],
+        "last_synced": now,
+        "total_found": result["total_found"],
+        "indexed_count": result["indexed_count"],
+        "skipped_count": result["skipped_count"],
+        "error_count": result["error_count"],
+        "total_chunks": result["total_chunks"],
+        "documents": summary_docs,
+        "stats": get_corpus_stats(),
+    }
+
+
+@app.post("/api/sources/upload")
+async def upload_source(
+    file: UploadFile = File(...),
+    x_teacher_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_teacher_pin(x_teacher_pin)
+    filename = Path(file.filename or "document.txt").name
+    data = await file.read()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds the 20 MB limit.")
+
+    try:
+        text = await asyncio.to_thread(extract_text_from_bytes, data, filename, file.content_type)
+        chunks = chunk_text(text)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not parse '{filename}': {exc}") from exc
+
+    if not chunks:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No readable text found inside '{filename}'.",
+        )
+
+    doc = upsert_uploaded_document(
+        {
+            "name": filename,
+            "mime_type": file.content_type or "application/octet-stream",
+            "unit_label": detect_unit_label(filename),
+            "size_bytes": len(data),
+            "char_count": len(text),
+            "chunks": chunks,
+            "status": "indexed",
+            "error_message": None,
+        }
+    )
+    return {"document": doc, "stats": get_corpus_stats()}
+
+
+@app.get("/api/sources")
+async def api_list_sources() -> dict[str, Any]:
+    return {"documents": list_documents(), "stats": get_corpus_stats()}
+
+
+@app.get("/api/sources/{doc_id}/preview")
+async def api_preview_source(doc_id: str) -> dict[str, Any]:
+    doc = get_document(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {"document": doc, "preview": get_document_preview(doc_id, max_chars=10000)}
+
+
+@app.delete("/api/sources/{doc_id}")
+async def api_delete_source(
+    doc_id: str,
+    x_teacher_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_teacher_pin(x_teacher_pin)
+    if not delete_document(doc_id):
+        raise HTTPException(status_code=404, detail="Document not found.")
+    return {"deleted": doc_id, "stats": get_corpus_stats()}
+
+
+# ---- Grounded Chat ----
+
+@app.post("/api/chat")
+async def api_chat(payload: ChatRequest) -> dict[str, Any]:
+    cfg = _effective_provider_config()
+    course_title = get_setting("course_title") or "your course"
+
+    extra_kw = await expand_query_to_english(
+        payload.message,
+        payload.language,
+        primary_provider=cfg["provider"],
+        primary_model=cfg["model"],
+        groq_api_key=cfg["groq_api_key"],
+        openrouter_api_key=cfg["openrouter_api_key"],
+    )
+
+    chunks = retrieve_chunks(
+        payload.message,
+        doc_ids=payload.source_doc_ids or None,
+        top_k=8,
+        extra_keywords=extra_kw,
+    )
+    citations = unique_citations(chunks)
+    context_block = format_context_block(chunks, max_total_chars=11000)
+
+    # Graceful offline fallback if no free API key is configured
+    if not cfg["groq_api_key"] and not cfg["openrouter_api_key"]:
+        return {
+            "reply": build_offline_grounded_reply(payload.message, chunks, payload.language),
+            "citations": citations,
+            "provider": "offline",
+            "model": "source-search",
+            "offline": True,
+        }
+
+    system_prompt = build_chat_system_prompt(
+        payload.mode,
+        payload.language,
+        course_title,
+        has_context=bool(chunks),
+    )
+
+    messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    for h in payload.history[-6:]:
+        messages.append({"role": h.role, "content": h.content[:2000]})
+
+    user_content = payload.message
+    if context_block:
+        user_content = (
+            f"GOOGLE DRIVE COURSE EXCERPTS:\n{context_block}\n\n"
+            f"---\nUSER QUESTION ({payload.mode.upper()} MODE):\n{payload.message}"
+        )
+    messages.append({"role": "user", "content": user_content})
+
+    try:
+        res = await generate_text(
+            messages,
+            primary_provider=cfg["provider"],
+            primary_model=cfg["model"],
+            groq_api_key=cfg["groq_api_key"],
+            openrouter_api_key=cfg["openrouter_api_key"],
+            temperature=0.3 if payload.mode == "student" else 0.45,
+            max_tokens=2200,
+        )
+        return {
+            "reply": res["text"],
+            "citations": citations,
+            "provider": res["provider"],
+            "model": res["model"],
+            "offline": False,
+        }
+    except LLMNotConfiguredError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+# ---- Quiz & Academic Document Generators ----
+
+@app.post("/api/generate/quiz")
+async def api_generate_quiz(payload: QuizRequest) -> dict[str, Any]:
+    cfg = _effective_provider_config()
+    if not cfg["groq_api_key"] and not cfg["openrouter_api_key"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Please configure a free Groq or OpenRouter API key in "
+                "Teacher Mode → Settings (or via GROQ_API_KEY / OPENROUTER_API_KEY env var) "
+                "to generate quizzes."
+            ),
+        )
+
+    course_title = get_setting("course_title") or "Course"
+    query_str = payload.topic.strip() or "key concepts definitions formulas important questions"
+    extra_kw = await expand_query_to_english(
+        query_str,
+        payload.language,
+        primary_provider=cfg["provider"],
+        primary_model=cfg["model"],
+        groq_api_key=cfg["groq_api_key"],
+        openrouter_api_key=cfg["openrouter_api_key"],
+    )
+    chunks = retrieve_chunks(
+        query_str,
+        doc_ids=payload.source_doc_ids or None,
+        top_k=10,
+        extra_keywords=extra_kw,
+    )
+    citations = unique_citations(chunks)
+    context_block = format_context_block(chunks, max_total_chars=12500)
+
+    messages = build_quiz_prompts(
+        topic=payload.topic,
+        question_types=payload.question_types,
+        num_questions=payload.num_questions,
+        difficulty=payload.difficulty,
+        bloom_level=payload.bloom_level,
+        marks_per_question=payload.marks_per_question,
+        language=payload.language,
+        course_title=course_title,
+        context_block=context_block,
+        custom_instructions=payload.custom_instructions,
+    )
+
+    max_tokens = min(6000, max(2000, payload.num_questions * 320))
+    try:
+        res = await generate_text(
+            messages,
+            primary_provider=cfg["provider"],
+            primary_model=cfg["model"],
+            groq_api_key=cfg["groq_api_key"],
+            openrouter_api_key=cfg["openrouter_api_key"],
+            temperature=0.35,
+            max_tokens=max_tokens,
+            json_mode=True,
+        )
+        quiz = parse_quiz_json(
+            res["text"],
+            fallback_title=f"{course_title} Quiz" + (f" — {payload.topic}" if payload.topic else ""),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Quiz generation failed: {exc}") from exc
+
+    markdown = quiz_to_markdown(quiz)
+    source_names = [c["name"] for c in citations if c.get("name")]
+
+    artifact = None
+    if payload.save_to_library:
+        artifact = save_artifact(
+            doc_type="quiz",
+            title=quiz["title"],
+            topic=payload.topic,
+            language=payload.language,
+            mode=payload.mode,
+            source_names=source_names,
+            content_markdown=markdown,
+            content_json=quiz,
+            metadata={
+                "num_questions": len(quiz["questions"]),
+                "difficulty": payload.difficulty,
+                "question_types": payload.question_types,
+                "provider": res["provider"],
+                "model": res["model"],
+            },
+        )
+
+    return {
+        "quiz": quiz,
+        "markdown": markdown,
+        "citations": citations,
+        "provider": res["provider"],
+        "model": res["model"],
+        "artifact": artifact,
+    }
+
+
+@app.post("/api/generate/document")
+async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
+    cfg = _effective_provider_config()
+    if not cfg["groq_api_key"] and not cfg["openrouter_api_key"]:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Please configure a free Groq or OpenRouter API key in "
+                "Teacher Mode → Settings (or via GROQ_API_KEY / OPENROUTER_API_KEY env var) "
+                "to generate academic documents."
+            ),
+        )
+
+    course_title = get_setting("course_title") or "Course"
+    query_str = " ".join(
+        p for p in [payload.topic, payload.title, payload.custom_type_label, payload.extra_instructions] if p
+    ).strip() or "syllabus overview units key concepts"
+
+    extra_kw = await expand_query_to_english(
+        query_str,
+        payload.language,
+        primary_provider=cfg["provider"],
+        primary_model=cfg["model"],
+        groq_api_key=cfg["groq_api_key"],
+        openrouter_api_key=cfg["openrouter_api_key"],
+    )
+    chunks = retrieve_chunks(
+        query_str,
+        doc_ids=payload.source_doc_ids or None,
+        top_k=12,
+        extra_keywords=extra_kw,
+    )
+    citations = unique_citations(chunks)
+    context_block = format_context_block(chunks, max_total_chars=14000)
+
+    messages = build_document_prompts(
+        doc_type=payload.doc_type,
+        title=payload.title,
+        topic=payload.topic,
+        custom_type_label=payload.custom_type_label,
+        extra_instructions=payload.extra_instructions,
+        duration_or_length=payload.duration_or_length,
+        audience_level=payload.audience_level,
+        language=payload.language,
+        course_title=course_title,
+        context_block=context_block,
+    )
+
+    try:
+        res = await generate_text(
+            messages,
+            primary_provider=cfg["provider"],
+            primary_model=cfg["model"],
+            groq_api_key=cfg["groq_api_key"],
+            openrouter_api_key=cfg["openrouter_api_key"],
+            temperature=0.4,
+            max_tokens=3600,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Document generation failed: {exc}") from exc
+
+    doc_label = (
+        payload.custom_type_label.strip()
+        if payload.doc_type == "custom" and payload.custom_type_label.strip()
+        else payload.doc_type.replace("_", " ").title()
+    )
+    final_title = payload.title.strip() or f"{doc_label}" + (f" — {payload.topic}" if payload.topic else "")
+    source_names = [c["name"] for c in citations if c.get("name")]
+
+    artifact = None
+    if payload.save_to_library:
+        artifact = save_artifact(
+            doc_type=payload.doc_type,
+            title=final_title,
+            topic=payload.topic,
+            language=payload.language,
+            mode="teacher",
+            source_names=source_names,
+            content_markdown=res["text"],
+            metadata={
+                "custom_type_label": payload.custom_type_label,
+                "duration_or_length": payload.duration_or_length,
+                "audience_level": payload.audience_level,
+                "provider": res["provider"],
+                "model": res["model"],
+            },
+        )
+
+    return {
+        "title": final_title,
+        "doc_type": payload.doc_type,
+        "markdown": res["text"],
+        "citations": citations,
+        "provider": res["provider"],
+        "model": res["model"],
+        "artifact": artifact,
+    }
+
+
+# ---- Saved Library ----
+
+@app.get("/api/artifacts")
+async def api_list_artifacts(
+    doc_type: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    return {"artifacts": list_artifacts(doc_type=doc_type or None, limit=limit)}
+
+
+@app.get("/api/artifacts/{artifact_id}")
+async def api_get_artifact(artifact_id: str) -> dict[str, Any]:
+    art = get_artifact(artifact_id)
+    if not art:
+        raise HTTPException(status_code=404, detail="Artifact not found.")
+    return {"artifact": art}
+
+
+@app.delete("/api/artifacts/{artifact_id}")
+async def api_delete_artifact(
+    artifact_id: str,
+    x_teacher_pin: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_teacher_pin(x_teacher_pin)
+    if not delete_artifact(artifact_id):
+        raise HTTPException(status_code=404, detail="Artifact not found.")
+    return {"deleted": artifact_id, "stats": get_corpus_stats()}
+
+
+# ---- Frontend Static Files & PWA Routes ----
+
+@app.get("/sw.js")
+async def service_worker() -> FileResponse:
+    return FileResponse(
+        FRONTEND_DIR / "sw.js",
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-cache", "Service-Worker-Allowed": "/"},
+    )
+
+
+@app.get("/manifest.webmanifest")
+async def web_manifest() -> FileResponse:
+    return FileResponse(
+        FRONTEND_DIR / "manifest.webmanifest",
+        media_type="application/manifest+json",
+    )
+
+
+if FRONTEND_DIR.exists():
+    app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
+
+
+@app.get("/{full_path:path}")
+async def spa_fallback(full_path: str):
+    if full_path.startswith("api/"):
+        return JSONResponse({"detail": "Not found"}, status_code=404)
+    candidate = (FRONTEND_DIR / full_path).resolve()
+    if full_path and candidate.is_file() and str(candidate).startswith(str(FRONTEND_DIR.resolve())):
+        return FileResponse(candidate)
+    return FileResponse(FRONTEND_DIR / "index.html")

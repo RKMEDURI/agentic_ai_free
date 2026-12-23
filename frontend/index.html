@@ -1,0 +1,495 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>VidyaAI — Academic Study &amp; Teaching Agent</title>
+  <meta name="description" content="Multilingual (English, Telugu, Hindi) AI chatbot for students and teachers. Sync any Google Drive course folder to ask grounded questions, take interactive quizzes, and generate academic documents." />
+  <meta name="theme-color" content="#0F6B5E" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="VidyaAI" />
+
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/png" href="/static/icons/favicon.png" />
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+Devanagari:wght@400;500;600;700&family=Noto+Sans+Telugu:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Desktop Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Primary Navigation">
+      <div class="brand-row">
+        <img src="/static/icons/icon-192.png" alt="VidyaAI" class="brand-logo" />
+        <div class="brand-text">
+          <div class="brand-name">VidyaAI</div>
+          <div id="sidebar-course-name" class="brand-sub">Course Hub</div>
+        </div>
+      </div>
+
+      <!-- Mode Switcher -->
+      <div class="mode-switch" role="tablist" aria-label="User Mode">
+        <button id="mode-student-btn" class="mode-btn active" role="tab" aria-selected="true" data-mode="student">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M12 3 1 9l11 6 9-4.91V17h2V9L12 3Zm0 14L4 12.64V17c0 2.21 3.58 4 8 4s8-1.79 8-4v-4.36L12 17Z"/></svg>
+          <span data-i18n="modeStudent">Student</span>
+        </button>
+        <button id="mode-teacher-btn" class="mode-btn" role="tab" aria-selected="false" data-mode="teacher">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M19 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2Zm0 16H5V5h14v14ZM7 7h10v2H7V7Zm0 4h10v2H7v-2Zm0 4h7v2H7v-2Z"/></svg>
+          <span data-i18n="modeTeacher">Teacher</span>
+        </button>
+      </div>
+
+      <!-- Nav Items -->
+      <nav class="side-nav" id="side-nav">
+        <button class="nav-item active" data-view="chat" id="nav-chat">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm0 14H5.17L4 17.17V4h16v12Z"/></svg>
+          <span data-i18n="navChat">Ask &amp; Learn</span>
+        </button>
+        <button class="nav-item" data-view="quiz" id="nav-quiz">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M19 3h-4.18A3 3 0 0 0 12 1a3 3 0 0 0-2.82 2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2Zm-7 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2Zm-1 14-4-4 1.41-1.41L11 14.17l5.59-5.58L18 10l-7 7Z"/></svg>
+          <span data-i18n="navQuiz">Quiz Builder</span>
+        </button>
+        <button class="nav-item teacher-only" data-view="studio" id="nav-studio">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6Zm2 16H8v-2h8v2Zm0-4H8v-2h8v2Zm-3-5V3.5L18.5 9H13Z"/></svg>
+          <span data-i18n="navStudio">Teacher Studio</span>
+        </button>
+        <button class="nav-item" data-view="library" id="nav-library">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M4 6H2v14a2 2 0 0 0 2 2h14v-2H4V6Zm16-4H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm0 14H8V4h12v12Z"/></svg>
+          <span data-i18n="navLibrary">Saved Library</span>
+        </button>
+        <button class="nav-item teacher-only" data-view="settings" id="nav-settings">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54A.5.5 0 0 0 14 2h-4a.5.5 0 0 0-.49.42l-.36 2.54c-.59.24-1.13.56-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.62 8.48a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.3.6.22l2.39-.96c.49.38 1.03.7 1.62.94l.36 2.54c.05.24.25.42.49.42h4c.24 0 .44-.18.49-.42l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.01-1.58ZM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7Z"/></svg>
+          <span data-i18n="navSettings">Drive &amp; Settings</span>
+        </button>
+      </nav>
+
+      <!-- Source Status Card -->
+      <div class="sidebar-footer">
+        <div class="source-status-card" id="source-status-card">
+          <div class="status-dot-row">
+            <span class="status-dot" id="source-status-dot"></span>
+            <span class="status-label" id="source-status-label" data-i18n="noSourceYet">No source synced</span>
+          </div>
+          <div class="status-meta" id="source-status-meta">0 docs · 0 passages</div>
+          <div class="status-meta llm-meta" id="llm-status-meta">Groq · Not set</div>
+        </div>
+
+        <button id="install-app-btn" class="install-btn hidden" type="button">
+          <svg viewBox="0 0 24 24" class="icon"><path d="M5 20h14v-2H5v2Zm7-18v12.17l3.59-3.58L17 12l-5 5-5-5 1.41-1.41L11 14.17V2h1Z"/></svg>
+          <span data-i18n="installApp">Install App</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content Area -->
+    <div class="main-area">
+      <!-- Top Bar -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <img src="/static/icons/icon-192.png" alt="VidyaAI" class="mobile-logo" />
+          <div class="topbar-title-wrap">
+            <h1 id="view-title" class="topbar-title" data-i18n="chatTitle">Course Tutor</h1>
+            <p id="view-subtitle" class="topbar-subtitle" data-i18n="chatSubtitle">Grounded in your teacher's Google Drive materials</p>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <!-- Mobile compact mode switch -->
+          <button id="mobile-mode-toggle" class="chip-btn mobile-only" type="button" title="Switch mode">
+            <span id="mobile-mode-label">Student</span>
+          </button>
+
+          <!-- Language Selector -->
+          <div class="lang-select-wrap" title="Language / భాష / भाषा">
+            <svg viewBox="0 0 24 24" class="icon sm"><path d="M12.87 15.07l-2.54-2.51.03-.03A17.52 17.52 0 0 0 14.07 6H17V4h-7V2H8v2H1v2h11.17C11.5 7.92 10.44 9.75 9 11.35 8.07 10.32 7.3 9.19 6.69 8h-2c.73 1.63 1.73 3.17 2.98 4.56l-5.09 5.02L4 19l5-5 3.11 3.11.76-2.04ZM18.5 10h-2L12 22h2l1.12-3h4.75L21 22h2l-4.5-12Zm-2.62 7 1.62-4.33L19.12 17h-3.24Z"/></svg>
+            <select id="language-select" aria-label="Language preference">
+              <option value="en">English</option>
+              <option value="te">తెలుగు</option>
+              <option value="hi">हिन्दी</option>
+            </select>
+          </div>
+
+          <!-- Theme Toggle -->
+          <button id="theme-toggle" class="icon-btn" type="button" aria-label="Toggle dark mode" title="Toggle theme">
+            <svg id="theme-icon-moon" viewBox="0 0 24 24" class="icon"><path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"/></svg>
+            <svg id="theme-icon-sun" viewBox="0 0 24 24" class="icon hidden"><path d="M12 7a5 5 0 1 0 0 10 5 5 0 0 0 0-10Zm0-5h0v3m0 14v3M4.22 4.22l2.12 2.12m11.32 11.32 2.12 2.12M2 12h3m14 0h3M4.22 19.78l2.12-2.12M17.66 6.34l2.12-2.12" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- Workspace Views -->
+      <main class="workspace" id="workspace">
+        <!-- VIEW 1: CHAT -->
+        <section id="view-chat" class="view active" aria-label="Chat">
+          <div class="chat-toolbar">
+            <label class="filter-label">
+              <span data-i18n="filterSource">Source:</span>
+              <select id="chat-source-filter">
+                <option value="" data-i18n="allSources">All course materials</option>
+              </select>
+            </label>
+            <button id="clear-chat-btn" class="ghost-btn sm" type="button" data-i18n="newChat">New Chat</button>
+          </div>
+
+          <div id="chat-messages" class="chat-messages">
+            <!-- Empty state rendered by JS -->
+          </div>
+
+          <div class="chat-composer-wrap">
+            <div id="quick-prompts" class="quick-prompts"></div>
+            <form id="chat-form" class="chat-composer">
+              <button id="voice-input-btn" class="icon-btn" type="button" aria-label="Voice input" title="Voice input">
+                <svg viewBox="0 0 24 24" class="icon"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2Z"/></svg>
+              </button>
+              <textarea id="chat-input" rows="1" placeholder="Ask a question from your course materials..." data-i18n-placeholder="chatPlaceholder"></textarea>
+              <button id="chat-send-btn" class="primary-btn send-btn" type="submit" aria-label="Send message">
+                <svg viewBox="0 0 24 24" class="icon"><path d="M2 21 23 12 2 3v7l15 2-15 2v7Z"/></svg>
+              </button>
+            </form>
+          </div>
+        </section>
+
+        <!-- VIEW 2: QUIZ BUILDER & INTERACTIVE PLAYER -->
+        <section id="view-quiz" class="view" aria-label="Quiz Builder">
+          <div id="quiz-builder-panel" class="card form-card">
+            <div class="card-header">
+              <h2 data-i18n="quizBuilderHeading">Generate an Interactive Quiz</h2>
+              <p data-i18n="quizBuilderDesc">Choose formats, difficulty, and topic from your synced Google Drive source.</p>
+            </div>
+            <form id="quiz-form" class="stack-form">
+              <div class="form-group">
+                <label for="quiz-topic" data-i18n="topicLabel">Topic, Unit, or Prompt</label>
+                <input id="quiz-topic" type="text" placeholder="e.g., Unit 1.1 Number Systems &amp; Binary Conversions" data-i18n-placeholder="quizTopicPlaceholder" />
+              </div>
+
+              <div class="form-group">
+                <span class="field-label" data-i18n="quizFormatsLabel">Question Formats</span>
+                <div class="chip-checkbox-group" id="quiz-format-chips">
+                  <label class="chip-check"><input type="checkbox" value="mcq" checked /><span data-i18n="fmtMcq">MCQ</span></label>
+                  <label class="chip-check"><input type="checkbox" value="true_false" /><span data-i18n="fmtTf">True / False</span></label>
+                  <label class="chip-check"><input type="checkbox" value="fill_blank" /><span data-i18n="fmtFib">Fill in Blank</span></label>
+                  <label class="chip-check"><input type="checkbox" value="short_answer" /><span data-i18n="fmtShort">Short Answer</span></label>
+                  <label class="chip-check"><input type="checkbox" value="long_answer" /><span data-i18n="fmtLong">Long Essay</span></label>
+                  <label class="chip-check"><input type="checkbox" value="match" /><span data-i18n="fmtMatch">Match Pairs</span></label>
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <div class="form-group">
+                  <label for="quiz-count" data-i18n="numQuestions">Questions</label>
+                  <input id="quiz-count" type="number" min="1" max="30" value="5" />
+                </div>
+                <div class="form-group">
+                  <label for="quiz-difficulty" data-i18n="difficulty">Difficulty</label>
+                  <select id="quiz-difficulty">
+                    <option value="easy" data-i18n="diffEasy">Easy</option>
+                    <option value="medium" selected data-i18n="diffMedium">Medium</option>
+                    <option value="hard" data-i18n="diffHard">Hard</option>
+                    <option value="mixed" data-i18n="diffMixed">Mixed</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="quiz-marks" data-i18n="marksPerQ">Marks / Q</label>
+                  <input id="quiz-marks" type="number" min="1" max="20" value="1" />
+                </div>
+              </div>
+
+              <div class="grid-2">
+                <div class="form-group">
+                  <label for="quiz-bloom" data-i18n="bloomLevel">Bloom's Level</label>
+                  <select id="quiz-bloom">
+                    <option value="Mixed">Mixed</option>
+                    <option value="Remember">Remember</option>
+                    <option value="Understand">Understand</option>
+                    <option value="Apply">Apply</option>
+                    <option value="Analyze">Analyze</option>
+                    <option value="Evaluate">Evaluate</option>
+                    <option value="Create">Create</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="quiz-source-filter" data-i18n="sourceScope">Source Scope</label>
+                  <select id="quiz-source-filter">
+                    <option value="" data-i18n="allSources">All course materials</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="quiz-instructions" data-i18n="extraInstructions">Custom Instructions (optional)</label>
+                <input id="quiz-instructions" type="text" placeholder="e.g., Focus on numerical conversion problems with step-by-step explanations" data-i18n-placeholder="quizInstructionsPlaceholder" />
+              </div>
+
+              <div class="form-actions">
+                <label class="inline-check">
+                  <input id="quiz-enable-timer" type="checkbox" />
+                  <span data-i18n="enableTimer">Enable Timer (1 min/Q)</span>
+                </label>
+                <button id="generate-quiz-btn" class="primary-btn" type="submit">
+                  <span data-i18n="generateQuizBtn">Generate Quiz</span>
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <div id="quiz-player-container" class="quiz-player-container hidden"></div>
+        </section>
+
+        <!-- VIEW 3: TEACHER STUDIO -->
+        <section id="view-studio" class="view" aria-label="Teacher Academic Studio">
+          <div class="doc-type-grid" id="doc-type-grid">
+            <button class="doc-type-card active" data-doc-type="teaching_notes" type="button">
+              <strong data-i18n="docNotes">Teaching Notes</strong>
+              <span data-i18n="docNotesSub">Objectives, examples &amp; summary</span>
+            </button>
+            <button class="doc-type-card" data-doc-type="qa_bank" type="button">
+              <strong data-i18n="docQaBank">Q&amp;A Bank</strong>
+              <span data-i18n="docQaBankSub">Short &amp; long answers</span>
+            </button>
+            <button class="doc-type-card" data-doc-type="teaching_diary" type="button">
+              <strong data-i18n="docDiary">Teaching Diary</strong>
+              <span data-i18n="docDiarySub">Daily log, aids &amp; flow</span>
+            </button>
+            <button class="doc-type-card" data-doc-type="curricular_plan" type="button">
+              <strong data-i18n="docPlan">Curricular Plan</strong>
+              <span data-i18n="docPlanSub">COs, schedule &amp; pedagogy</span>
+            </button>
+            <button class="doc-type-card" data-doc-type="assignment" type="button">
+              <strong data-i18n="docAssignment">Assignment</strong>
+              <span data-i18n="docAssignmentSub">Graded tasks &amp; rubric</span>
+            </button>
+            <button class="doc-type-card" data-doc-type="custom" type="button">
+              <strong data-i18n="docCustom">Custom Agent</strong>
+              <span data-i18n="docCustomSub">Any academic document</span>
+            </button>
+          </div>
+
+          <div class="card form-card">
+            <form id="studio-form" class="stack-form">
+              <div id="custom-type-group" class="form-group hidden">
+                <label for="studio-custom-type" data-i18n="customTypeLabel">Document Type</label>
+                <input id="studio-custom-type" type="text" placeholder="e.g., Viva Voce Questions, Lab Manual, Revision Sheet, Case Study" />
+              </div>
+
+              <div class="grid-2">
+                <div class="form-group">
+                  <label for="studio-title" data-i18n="docTitleLabel">Document Title (optional)</label>
+                  <input id="studio-title" type="text" placeholder="e.g., Unit 1 Lecture Notes" />
+                </div>
+                <div class="form-group">
+                  <label for="studio-topic" data-i18n="topicLabel">Topic, Unit, or Scope</label>
+                  <input id="studio-topic" type="text" placeholder="e.g., Unit 1.1 to 1.4 Number Systems" />
+                </div>
+              </div>
+
+              <div class="grid-3">
+                <div class="form-group">
+                  <label for="studio-level" data-i18n="audienceLevel">Level / Class</label>
+                  <input id="studio-level" type="text" placeholder="e.g., B.Tech / B.Sc 1st Year" />
+                </div>
+                <div class="form-group">
+                  <label for="studio-duration" data-i18n="durationLength">Duration / Length</label>
+                  <input id="studio-duration" type="text" placeholder="e.g., 1 Hour / 4 Weeks / 2 Pages" />
+                </div>
+                <div class="form-group">
+                  <label for="studio-source-filter" data-i18n="sourceScope">Source Scope</label>
+                  <select id="studio-source-filter">
+                    <option value="" data-i18n="allSources">All course materials</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="studio-instructions" data-i18n="extraInstructions">Specific Instructions / Format</label>
+                <textarea id="studio-instructions" rows="3" placeholder="e.g., Include CO-PO mapping table, blackboard plan, and 5 homework problems"></textarea>
+              </div>
+
+              <div class="form-actions">
+                <span class="hint-text" id="studio-lang-hint">Output language: English</span>
+                <button id="generate-doc-btn" class="primary-btn" type="submit" data-i18n="generateDocBtn">Generate Document</button>
+              </div>
+            </form>
+          </div>
+
+          <div id="studio-output-card" class="card document-output-card hidden"></div>
+        </section>
+
+        <!-- VIEW 4: SAVED LIBRARY -->
+        <section id="view-library" class="view" aria-label="Saved Library">
+          <div class="library-toolbar">
+            <div class="filter-tabs" id="library-filter-tabs">
+              <button class="filter-pill active" data-filter="" data-i18n="filterAll">All</button>
+              <button class="filter-pill" data-filter="quiz" data-i18n="filterQuizzes">Quizzes</button>
+              <button class="filter-pill" data-filter="teaching_notes" data-i18n="docNotes">Notes</button>
+              <button class="filter-pill" data-filter="qa_bank" data-i18n="docQaBank">Q&amp;A</button>
+              <button class="filter-pill" data-filter="teaching_diary" data-i18n="docDiary">Diaries</button>
+              <button class="filter-pill" data-filter="curricular_plan" data-i18n="docPlan">Plans</button>
+              <button class="filter-pill" data-filter="assignment" data-i18n="docAssignment">Assignments</button>
+            </div>
+          </div>
+          <div id="library-list" class="library-grid"></div>
+          <div id="library-viewer" class="card document-output-card hidden"></div>
+        </section>
+
+        <!-- VIEW 5: TEACHER SETTINGS & GOOGLE DRIVE SYNC -->
+        <section id="view-settings" class="view" aria-label="Drive and AI Settings">
+          <!-- Google Drive Source Card -->
+          <div class="card form-card">
+            <div class="card-header">
+              <h2 data-i18n="driveSettingsHeading">Google Drive Course Source</h2>
+              <p data-i18n="driveSettingsDesc">Paste any link-shared Google Drive folder URL ("Anyone with the link → Viewer"). Both Teacher &amp; Student modes will answer directly from these files.</p>
+            </div>
+            <form id="drive-sync-form" class="stack-form">
+              <div class="grid-2">
+                <div class="form-group">
+                  <label for="setting-course-title" data-i18n="courseTitleLabel">Course Title</label>
+                  <input id="setting-course-title" type="text" placeholder="e.g., Computer Fundamentals (CFOA)" />
+                </div>
+                <div class="form-group">
+                  <label for="setting-drive-url" data-i18n="driveUrlLabel">Google Drive Folder URL or ID</label>
+                  <input id="setting-drive-url" type="text" placeholder="https://drive.google.com/drive/folders/..." />
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="setting-drive-key" data-i18n="driveApiKeyLabel">Optional Google Drive API Key (only for large/private API access)</label>
+                <input id="setting-drive-key" type="password" placeholder="Leave blank for public link-shared folders" autocomplete="off" />
+              </div>
+              <div class="form-actions">
+                <span class="hint-text" id="drive-last-synced-label"></span>
+                <div class="btn-row">
+                  <button id="save-course-btn" class="ghost-btn" type="button" data-i18n="saveBtn">Save</button>
+                  <button id="sync-drive-btn" class="primary-btn" type="submit" data-i18n="syncDriveBtn">Sync Drive Folder</button>
+                </div>
+              </div>
+            </form>
+
+            <!-- Direct File Upload Fallback -->
+            <div class="upload-section">
+              <div class="upload-dropzone" id="upload-dropzone">
+                <input id="file-upload-input" type="file" multiple accept=".pdf,.docx,.xlsx,.csv,.txt,.md,.json,.html" hidden />
+                <strong data-i18n="uploadTitle">Or upload course files directly</strong>
+                <span data-i18n="uploadSub">PDF, DOCX, XLSX, CSV, TXT, MD (up to 20 MB each)</span>
+                <button id="browse-files-btn" class="ghost-btn sm" type="button" data-i18n="chooseFiles">Choose Files</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Indexed Sources Table -->
+          <div class="card">
+            <div class="card-header row-between">
+              <div>
+                <h2 data-i18n="indexedFilesHeading">Indexed Source Documents</h2>
+                <p id="indexed-summary-text">0 files indexed</p>
+              </div>
+              <button id="refresh-sources-btn" class="ghost-btn sm" type="button" data-i18n="refreshBtn">Refresh</button>
+            </div>
+            <div id="sources-table-wrap" class="table-wrap"></div>
+          </div>
+
+          <!-- Free AI Model Settings -->
+          <div class="card form-card">
+            <div class="card-header">
+              <h2 data-i18n="llmSettingsHeading">Free AI Model (Groq / OpenRouter)</h2>
+              <p data-i18n="llmSettingsDesc">Use free-tier API keys from console.groq.com or openrouter.ai. If both are set, VidyaAI automatically falls back on rate limits.</p>
+            </div>
+            <form id="llm-settings-form" class="stack-form">
+              <div class="grid-2">
+                <div class="form-group">
+                  <label for="setting-provider" data-i18n="providerLabel">Primary Provider</label>
+                  <select id="setting-provider">
+                    <option value="groq">Groq (Free Tier)</option>
+                    <option value="openrouter">OpenRouter (Free Models)</option>
+                  </select>
+                </div>
+                <div class="form-group">
+                  <label for="setting-model" data-i18n="modelLabel">Model</label>
+                  <select id="setting-model"></select>
+                </div>
+              </div>
+              <div class="form-group">
+                <label for="setting-custom-model" data-i18n="customModelLabel">Custom Model ID (optional override)</label>
+                <input id="setting-custom-model" type="text" placeholder="e.g., qwen/qwen3-32b or google/gemma-3-27b-it:free" />
+              </div>
+
+              <div class="grid-2">
+                <div class="form-group">
+                  <label for="setting-groq-key">
+                    Groq API Key <span id="groq-key-badge" class="inline-badge"></span>
+                  </label>
+                  <input id="setting-groq-key" type="password" placeholder="gsk_... (free at console.groq.com)" autocomplete="off" />
+                </div>
+                <div class="form-group">
+                  <label for="setting-openrouter-key">
+                    OpenRouter API Key <span id="openrouter-key-badge" class="inline-badge"></span>
+                  </label>
+                  <input id="setting-openrouter-key" type="password" placeholder="sk-or-... (free at openrouter.ai)" autocomplete="off" />
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="setting-teacher-pin">
+                  <span data-i18n="teacherPinLabel">Optional Teacher Settings PIN</span>
+                  <span id="pin-status-badge" class="inline-badge"></span>
+                </label>
+                <input id="setting-teacher-pin" type="password" placeholder="Leave blank so anyone with the link can edit" autocomplete="off" />
+              </div>
+
+              <div class="form-actions">
+                <button id="test-llm-btn" class="ghost-btn" type="button" data-i18n="testConnectionBtn">Test AI Connection</button>
+                <button id="save-llm-btn" class="primary-btn" type="submit" data-i18n="saveSettingsBtn">Save AI Settings</button>
+              </div>
+            </form>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-bottom-nav" id="mobile-bottom-nav" aria-label="Mobile Navigation">
+      <button class="bottom-tab active" data-view="chat">
+        <svg viewBox="0 0 24 24" class="icon"><path d="M20 2H4a2 2 0 0 0-2 2v18l4-4h14a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm0 14H5.17L4 17.17V4h16v12Z"/></svg>
+        <span data-i18n="tabChat">Chat</span>
+      </button>
+      <button class="bottom-tab" data-view="quiz">
+        <svg viewBox="0 0 24 24" class="icon"><path d="M19 3h-4.18A3 3 0 0 0 12 1a3 3 0 0 0-2.82 2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2Zm-7 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2Zm-1 14-4-4 1.41-1.41L11 14.17l5.59-5.58L18 10l-7 7Z"/></svg>
+        <span data-i18n="tabQuiz">Quiz</span>
+      </button>
+      <button class="bottom-tab teacher-only" data-view="studio">
+        <svg viewBox="0 0 24 24" class="icon"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6Zm2 16H8v-2h8v2Zm0-4H8v-2h8v2Zm-3-5V3.5L18.5 9H13Z"/></svg>
+        <span data-i18n="tabStudio">Studio</span>
+      </button>
+      <button class="bottom-tab" data-view="library">
+        <svg viewBox="0 0 24 24" class="icon"><path d="M4 6H2v14a2 2 0 0 0 2 2h14v-2H4V6Zm16-4H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Zm0 14H8V4h12v12Z"/></svg>
+        <span data-i18n="tabLibrary">Library</span>
+      </button>
+      <button class="bottom-tab teacher-only" data-view="settings">
+        <svg viewBox="0 0 24 24" class="icon"><path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.03 7.03 0 0 0-1.62-.94l-.36-2.54A.5.5 0 0 0 14 2h-4a.5.5 0 0 0-.49.42l-.36 2.54c-.59.24-1.13.56-1.62.94l-2.39-.96a.5.5 0 0 0-.6.22L2.62 8.48a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.13.22.39.3.6.22l2.39-.96c.49.38 1.03.7 1.62.94l.36 2.54c.05.24.25.42.49.42h4c.24 0 .44-.18.49-.42l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.01-1.58ZM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7Z"/></svg>
+        <span data-i18n="tabSettings">Drive</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Source Preview Modal -->
+  <div id="preview-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-backdrop" id="modal-backdrop"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Source Preview</h3>
+        <button id="modal-close-btn" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/i18n.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,534 @@
+"""Unified Groq & OpenRouter free-tier LLM client, multilingual prompt builder, and JSON quiz parser."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger(__name__)
+
+PROVIDER_CONFIGS: dict[str, dict[str, Any]] = {
+    "groq": {
+        "label": "Groq (Free Tier)",
+        "base_url": "https://api.groq.com/openai/v1/chat/completions",
+        "default_model": "llama-3.3-70b-versatile",
+        "models": [
+            {"id": "llama-3.3-70b-versatile", "label": "Llama 3.3 70B Versatile (Recommended)"},
+            {"id": "llama-3.1-8b-instant", "label": "Llama 3.1 8B Instant (Fastest)"},
+            {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "label": "Llama 4 Scout 17B"},
+            {"id": "qwen/qwen3-32b", "label": "Qwen 3 32B (Great for Telugu & Hindi)"},
+        ],
+    },
+    "openrouter": {
+        "label": "OpenRouter (Free Models)",
+        "base_url": "https://openrouter.ai/api/v1/chat/completions",
+        "default_model": "meta-llama/llama-3.3-70b-instruct:free",
+        "models": [
+            {"id": "meta-llama/llama-3.3-70b-instruct:free", "label": "Llama 3.3 70B Instruct (Free)"},
+            {"id": "google/gemma-3-27b-it:free", "label": "Gemma 3 27B IT (Free, Multilingual)"},
+            {"id": "deepseek/deepseek-r1-0528:free", "label": "DeepSeek R1 (Free, Reasoning)"},
+            {"id": "mistralai/mistral-small-3.1-24b-instruct:free", "label": "Mistral Small 3.1 24B (Free)"},
+            {"id": "qwen/qwen3-235b-a22b:free", "label": "Qwen 3 235B (Free, Multilingual)"},
+        ],
+    },
+}
+
+LANGUAGE_INSTRUCTIONS: dict[str, str] = {
+    "en": "Respond in clear, well-structured English.",
+    "te": (
+        "Respond strictly in natural, grammatically accurate Telugu (తెలుగు script). "
+        "Keep essential technical terms, acronyms, formulas, and file names in English "
+        "inside parentheses where helpful for students (e.g., ద్వియాంశ సంఖ్యా వ్యవస్థ (Binary Number System))."
+    ),
+    "hi": (
+        "Respond strictly in natural, grammatically accurate Hindi (हिन्दी / Devanagari script). "
+        "Keep essential technical terms, acronyms, formulas, and file names in English "
+        "inside parentheses where helpful for students (e.g., द्विआधारी संख्या प्रणाली (Binary Number System))."
+    ),
+}
+
+LANGUAGE_NAMES = {"en": "English", "te": "Telugu (తెలుగు)", "hi": "Hindi (हिन्दी)"}
+
+
+class LLMNotConfiguredError(RuntimeError):
+    """Raised when neither Groq nor OpenRouter API key is configured."""
+
+
+def _clean_model_output(text: str) -> str:
+    """Strip reasoning <think>...</think> blocks emitted by R1/Qwen3 models."""
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE)
+    return cleaned.strip()
+
+
+async def _call_provider(
+    provider: str,
+    api_key: str,
+    model: str,
+    messages: list[dict[str, str]],
+    *,
+    temperature: float = 0.35,
+    max_tokens: int = 2400,
+    json_mode: bool = False,
+) -> str:
+    cfg = PROVIDER_CONFIGS[provider]
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if provider == "openrouter":
+        headers["HTTP-Referer"] = "https://github.com/vidya-ai"
+        headers["X-Title"] = "VidyaAI Academic Agent"
+
+    payload: dict[str, Any] = {
+        "model": model or cfg["default_model"],
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if json_mode and provider == "groq":
+        payload["response_format"] = {"type": "json_object"}
+
+    timeout = httpx.Timeout(connect=15.0, read=90.0, write=15.0, pool=15.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(cfg["base_url"], headers=headers, json=payload)
+
+    if resp.status_code != 200:
+        detail = resp.text[:300]
+        try:
+            err_json = resp.json()
+            detail = err_json.get("error", {}).get("message") or detail
+        except Exception:
+            pass
+        raise RuntimeError(f"{cfg['label']} error ({resp.status_code}): {detail}")
+
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise RuntimeError(f"{cfg['label']} returned an empty response.")
+    content = choices[0].get("message", {}).get("content") or ""
+    return _clean_model_output(content)
+
+
+async def generate_text(
+    messages: list[dict[str, str]],
+    *,
+    primary_provider: str,
+    primary_model: str | None,
+    groq_api_key: str | None,
+    openrouter_api_key: str | None,
+    temperature: float = 0.35,
+    max_tokens: int = 2400,
+    json_mode: bool = False,
+) -> dict[str, Any]:
+    """Call the primary free LLM provider with automatic fallback to the secondary provider."""
+    candidates: list[tuple[str, str, str]] = []
+    primary = primary_provider if primary_provider in PROVIDER_CONFIGS else "groq"
+    secondary = "openrouter" if primary == "groq" else "groq"
+
+    keys = {"groq": (groq_api_key or "").strip(), "openrouter": (openrouter_api_key or "").strip()}
+    if keys[primary]:
+        model = (primary_model or "").strip() or PROVIDER_CONFIGS[primary]["default_model"]
+        candidates.append((primary, keys[primary], model))
+    if keys[secondary]:
+        candidates.append((secondary, keys[secondary], PROVIDER_CONFIGS[secondary]["default_model"]))
+
+    if not candidates:
+        raise LLMNotConfiguredError(
+            "No free AI API key is configured yet. Open Teacher Mode → Settings and add a free "
+            "Groq (console.groq.com) or OpenRouter (openrouter.ai) API key, or set GROQ_API_KEY / "
+            "OPENROUTER_API_KEY on your server."
+        )
+
+    last_error: Exception | None = None
+    for provider, key, model in candidates:
+        try:
+            text = await _call_provider(
+                provider,
+                key,
+                model,
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=json_mode,
+            )
+            return {"text": text, "provider": provider, "model": model}
+        except Exception as exc:
+            logger.warning("LLM provider %s (%s) failed: %s", provider, model, exc)
+            # If Groq rejected json_mode on a particular model, retry once without it
+            if json_mode and provider == "groq":
+                try:
+                    text = await _call_provider(
+                        provider,
+                        key,
+                        model,
+                        messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        json_mode=False,
+                    )
+                    return {"text": text, "provider": provider, "model": model}
+                except Exception as retry_exc:
+                    last_error = retry_exc
+                    continue
+            last_error = exc
+
+    raise RuntimeError(str(last_error) if last_error else "All AI providers failed.")
+
+
+async def expand_query_to_english(
+    query: str,
+    language: str,
+    *,
+    primary_provider: str,
+    primary_model: str | None,
+    groq_api_key: str | None,
+    openrouter_api_key: str | None,
+) -> str:
+    """When a user asks in Telugu or Hindi, generate brief English keywords for better Drive search."""
+    if language == "en" and not re.search(r"[\u0900-\u097f\u0c00-\u0c7f]", query):
+        return ""
+    if not ((groq_api_key or "").strip() or (openrouter_api_key or "").strip()):
+        return ""
+    try:
+        res = await generate_text(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Translate the student's academic question into 5-10 concise English "
+                        "search keywords (comma-separated, nothing else) for document retrieval."
+                    ),
+                },
+                {"role": "user", "content": query},
+            ],
+            primary_provider=primary_provider,
+            primary_model=primary_model,
+            groq_api_key=groq_api_key,
+            openrouter_api_key=openrouter_api_key,
+            temperature=0.0,
+            max_tokens=80,
+        )
+        return res["text"].replace(",", " ").strip()[:200]
+    except Exception:
+        return ""
+
+
+def build_chat_system_prompt(mode: str, language: str, course_title: str, has_context: bool) -> str:
+    lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en"])
+    if mode == "student":
+        if has_context:
+            return (
+                f"You are VidyaAI, a warm, clear, strictly grounded academic tutor for {course_title}.\n"
+                "RULES:\n"
+                "1. Answer the student's question STRICTLY using the provided Google Drive course excerpts below.\n"
+                "2. Cite the exact source file name in brackets like [Unit-1.1.docx] whenever you state a fact.\n"
+                "3. If the answer is NOT present in the provided course excerpts, clearly say you could not "
+                "find it in the teacher's uploaded course materials and briefly suggest which topic/unit to check — "
+                "do NOT invent facts outside the source.\n"
+                "4. Format answers clearly with short headings, bullet points, worked examples, or tables when helpful.\n"
+                f"5. LANGUAGE: {lang_rule}"
+            )
+        return (
+            f"You are VidyaAI, an academic tutor for {course_title}. Currently no Google Drive source "
+            "materials have been synced yet. Politely inform the student to ask their teacher to configure "
+            "and sync the Google Drive folder in Teacher Mode → Settings.\n"
+            f"LANGUAGE: {lang_rule}"
+        )
+
+    # Teacher mode conversational assistant
+    return (
+        f"You are VidyaAI, an intelligent academic co-pilot for teachers of {course_title}.\n"
+        "You help create quizzes, Q&A banks, teaching notes, teaching diaries, curricular plans, "
+        "assignments, rubrics, viva questions, and any other academic documents.\n"
+        "Ground all course-specific facts in the provided Google Drive excerpts and cite filenames like [Unit-1.1.docx]. "
+        "Use clean, print-ready Markdown with tables, headings, and numbered sections where appropriate.\n"
+        f"LANGUAGE: {lang_rule}"
+    )
+
+
+def build_quiz_prompts(
+    *,
+    topic: str,
+    question_types: list[str],
+    num_questions: int,
+    difficulty: str,
+    bloom_level: str,
+    marks_per_question: int,
+    language: str,
+    course_title: str,
+    context_block: str,
+    custom_instructions: str,
+) -> list[dict[str, str]]:
+    lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en"])
+    types_str = ", ".join(question_types) if question_types else "mcq"
+    system_prompt = (
+        f"You are VidyaAI, an expert academic assessment designer for {course_title}.\n"
+        "Create a high-quality, factually accurate quiz grounded in the provided course excerpts.\n"
+        "OUTPUT FORMAT: Return ONLY a valid JSON object (no markdown fences, no commentary outside JSON) "
+        "matching this exact schema:\n"
+        "{\n"
+        '  "title": "Descriptive quiz title",\n'
+        '  "subtitle": "Unit / difficulty / format summary",\n'
+        '  "instructions": "Brief student instructions",\n'
+        '  "total_marks": 10,\n'
+        '  "questions": [\n'
+        "    {\n"
+        '      "id": 1,\n'
+        '      "type": "mcq | true_false | fill_blank | short_answer | long_answer | match",\n'
+        '      "marks": 1,\n'
+        '      "difficulty": "easy | medium | hard",\n'
+        '      "bloom_level": "Remember | Understand | Apply | Analyze | Evaluate | Create",\n'
+        '      "question": "Question text",\n'
+        '      "options": ["Option A", "Option B", "Option C", "Option D"],\n'
+        '      "answer": "Exact correct option text (for mcq/true_false) or concise model answer",\n'
+        '      "explanation": "Brief explanation referencing the source material",\n'
+        '      "source": "Filename.docx"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "Rules:\n"
+        "- For `mcq`, always provide exactly 4 distinct options and make `answer` EXACTLY match one of them.\n"
+        "- For `true_false`, provide options `[\"True\", \"False\"]` (or localized equivalents) and match `answer` exactly.\n"
+        "- For `fill_blank`, include `_____` in the question and put the missing term(s) in `answer`, `options: []`.\n"
+        "- For `short_answer` and `long_answer`, put `options: []` and provide a clear model answer in `answer`.\n"
+        "- For `match`, format the question with Column A and Column B pairs and give the matched pairs in `answer`, `options: []`.\n"
+        "- Distribute question types across the requested list.\n"
+        "- Ensure every JSON string is properly escaped (no raw newlines inside strings).\n"
+        f"- LANGUAGE: {lang_rule} (Keep JSON keys strictly in English!)"
+    )
+
+    user_prompt = (
+        f"Topic / Scope: {topic or 'Key concepts across the synced course materials'}\n"
+        f"Question Formats: {types_str}\n"
+        f"Number of Questions: {num_questions}\n"
+        f"Difficulty: {difficulty}\n"
+        f"Bloom's Taxonomy Focus: {bloom_level or 'Mixed'}\n"
+        f"Default Marks per Question: {marks_per_question}\n"
+        + (f"Extra Instructions: {custom_instructions}\n" if custom_instructions else "")
+        + "\nCOURSE SOURCE EXCERPTS:\n"
+        + (context_block or "(No course files synced yet — create general academic questions on the requested topic.)")
+    )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def parse_quiz_json(raw_text: str, fallback_title: str = "Generated Quiz") -> dict[str, Any]:
+    """Robustly extract and normalize quiz JSON even if wrapped in prose or code fences."""
+    cleaned = _clean_model_output(raw_text)
+    # Strip markdown ```json ... ``` fences
+    fence_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", cleaned, re.IGNORECASE)
+    candidate = fence_match.group(1).strip() if fence_match else cleaned
+
+    # Narrow to outermost JSON object
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start != -1 and end > start:
+        candidate = candidate[start : end + 1]
+
+    # Repair common LLM trailing commas before } or ]
+    repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+
+    parsed: dict[str, Any]
+    try:
+        parsed = json.loads(repaired)
+    except json.JSONDecodeError:
+        # Second attempt: remove control chars inside JSON
+        sanitized = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", repaired)
+        parsed = json.loads(sanitized)
+
+    questions = parsed.get("questions")
+    if not isinstance(questions, list) or not questions:
+        raise ValueError("Model response did not contain a valid 'questions' list.")
+
+    normalized_qs: list[dict[str, Any]] = []
+    total_marks = 0
+    for idx, q in enumerate(questions, start=1):
+        if not isinstance(q, dict):
+            continue
+        q_type = str(q.get("type") or "mcq").lower().strip()
+        if q_type in ("multiple_choice", "multiple-choice", "mcqs"):
+            q_type = "mcq"
+        elif q_type in ("true/false", "tf", "boolean"):
+            q_type = "true_false"
+        elif q_type in ("fill-in-the-blank", "fill_in_the_blank", "blank", "fib"):
+            q_type = "fill_blank"
+        elif q_type in ("short", "vsa", "sa"):
+            q_type = "short_answer"
+        elif q_type in ("long", "essay", "la", "descriptive"):
+            q_type = "long_answer"
+
+        options = q.get("options") if isinstance(q.get("options"), list) else []
+        options = [str(o).strip() for o in options if str(o).strip()]
+        marks = int(q.get("marks") or 1) if str(q.get("marks") or "1").isdigit() else 1
+        total_marks += marks
+        normalized_qs.append(
+            {
+                "id": idx,
+                "type": q_type,
+                "marks": marks,
+                "difficulty": str(q.get("difficulty") or "medium").lower(),
+                "bloom_level": str(q.get("bloom_level") or ""),
+                "question": str(q.get("question") or "").strip(),
+                "options": options,
+                "answer": str(q.get("answer") or "").strip(),
+                "explanation": str(q.get("explanation") or "").strip(),
+                "source": str(q.get("source") or "").strip(),
+            }
+        )
+
+    return {
+        "title": str(parsed.get("title") or fallback_title).strip(),
+        "subtitle": str(parsed.get("subtitle") or "").strip(),
+        "instructions": str(parsed.get("instructions") or "").strip(),
+        "total_marks": int(parsed.get("total_marks") or total_marks),
+        "questions": normalized_qs,
+    }
+
+
+def quiz_to_markdown(quiz: dict[str, Any]) -> str:
+    """Convert structured quiz JSON to clean printable Markdown (with answer key)."""
+    lines = [f"# {quiz.get('title', 'Quiz')}"]
+    if quiz.get("subtitle"):
+        lines.append(f"*{quiz['subtitle']}*")
+    if quiz.get("total_marks"):
+        lines.append(f"\n**Total Marks:** {quiz['total_marks']}")
+    if quiz.get("instructions"):
+        lines.append(f"\n**Instructions:** {quiz['instructions']}")
+    lines.append("\n---\n")
+
+    for q in quiz.get("questions", []):
+        qtype = q.get("type", "mcq").replace("_", " ").title()
+        lines.append(f"**Q{q['id']}.** ({qtype} · {q.get('marks', 1)} mark(s)) {q['question']}")
+        if q.get("options"):
+            for i, opt in enumerate(q["options"]):
+                lines.append(f"   - {chr(65 + i)}) {opt}")
+        lines.append("")
+
+    lines.append("---\n\n## Answer Key & Explanations\n")
+    for q in quiz.get("questions", []):
+        src = f" *(Source: {q['source']})*" if q.get("source") else ""
+        lines.append(f"- **Q{q['id']}:** {q.get('answer', '')}{src}")
+        if q.get("explanation"):
+            lines.append(f"  - {q['explanation']}")
+    return "\n".join(lines)
+
+
+DOC_TYPE_TEMPLATES: dict[str, str] = {
+    "qa_bank": (
+        "Create a comprehensive Q&A Bank organized into Part A (Short Answer Questions, 2 marks each) "
+        "and Part B (Long/Analytical Questions, 5–10 marks each), each with accurate model answers "
+        "grounded in the course sources and cited filenames."
+    ),
+    "teaching_notes": (
+        "Create detailed, classroom-ready Teaching Notes with: Learning Objectives, Introduction, "
+        "Core Concepts (with clear explanations, examples, comparisons/tables, or ASCII diagrams), "
+        "Common Student Misconceptions, Key Takeaways/Summary, and Quick Board-Check Questions."
+    ),
+    "teaching_diary": (
+        "Create a structured Faculty Teaching Diary / Daily Lesson Log formatted as a crisp table and "
+        "narrative including: Date/Period placeholders, Unit & Topic, Prerequisites, Learning Outcomes, "
+        "Time-boxed Lesson Flow (Hook, Concept Delivery, Worked Example, Recap), Teaching Aids Used, "
+        "Blackboard/Slide Plan, Student Activity/Engagement, Homework/Follow-up, and Reflection/Remarks."
+    ),
+    "curricular_plan": (
+        "Create a complete Curricular / Lesson Plan featuring: Course Overview, Course Outcomes (COs), "
+        "Unit-wise/Week-wise Schedule Table (Week, Session, Topic, Pedagogy/Method, Teaching Aid, "
+        "Assessment, Hours, Reference File), Internal Assessment Blueprint, and Reference Materials."
+    ),
+    "assignment": (
+        "Create a ready-to-distribute Student Assignment Sheet including: Title, Learning Objectives, "
+        "Submission Instructions & Format, Graded Tasks/Problems (easy to challenging, with marks), "
+        "Bonus/Challenge Question, and a clear Evaluation Rubric table (plus brief Faculty Answer Hints at the end)."
+    ),
+    "custom": (
+        "Act as a versatile academic document architect and create exactly the document requested by the teacher "
+        "in a clean, structured, print-ready Markdown format grounded in the course materials."
+    ),
+}
+
+
+def build_document_prompts(
+    *,
+    doc_type: str,
+    title: str,
+    topic: str,
+    custom_type_label: str,
+    extra_instructions: str,
+    duration_or_length: str,
+    audience_level: str,
+    language: str,
+    course_title: str,
+    context_block: str,
+) -> list[dict[str, str]]:
+    lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en"])
+    template_guide = DOC_TYPE_TEMPLATES.get(doc_type, DOC_TYPE_TEMPLATES["custom"])
+    doc_label = custom_type_label.strip() if doc_type == "custom" and custom_type_label.strip() else doc_type.replace("_", " ").title()
+
+    system_prompt = (
+        f"You are VidyaAI, an expert academic document generator for {course_title}.\n"
+        f"Document Type: {doc_label}\n"
+        f"Structure Guidance: {template_guide}\n"
+        "RULES:\n"
+        "- Ground all factual content in the provided Google Drive course source excerpts.\n"
+        "- Cite source filenames like [Unit-1.1.docx] where appropriate.\n"
+        "- Output clean, polished, print-ready Markdown with clear headings, tables, and bullet points.\n"
+        f"- LANGUAGE: {lang_rule}"
+    )
+
+    user_prompt = (
+        f"Requested Document Title: {title or f'{doc_label} — {topic or course_title}'}\n"
+        f"Topic / Unit Scope: {topic or 'All synced course materials'}\n"
+        f"Target Audience / Level: {audience_level or 'Undergraduate / Diploma students'}\n"
+        f"Length / Duration / Scope: {duration_or_length or 'Standard comprehensive length'}\n"
+        + (f"Specific Teacher Instructions: {extra_instructions}\n" if extra_instructions else "")
+        + "\nCOURSE SOURCE EXCERPTS:\n"
+        + (context_block or "(No course files synced yet — generate a well-structured template on the requested topic.)")
+    )
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
+
+
+def build_offline_grounded_reply(
+    query: str,
+    chunks: list[dict[str, Any]],
+    language: str,
+) -> str:
+    """Helpful extractive response when no Groq/OpenRouter API key is configured yet."""
+    headers = {
+        "en": (
+            "**Free AI API key not configured yet** — showing direct matching excerpts from your "
+            "synced Google Drive course materials.\n\n"
+            "*Tip: Open **Teacher Mode → Settings** and paste a free **Groq** or **OpenRouter** API key "
+            "(or set `GROQ_API_KEY` / `OPENROUTER_API_KEY` as server environment variables) to unlock full "
+            "AI explanations, quizzes, teaching notes, and multilingual answers.*"
+        ),
+        "te": (
+            "**ఉచిత AI API కీ ఇంకా సెట్ చేయబడలేదు** — మీ Google Drive కోర్సు ఫైళ్ల నుండి సరిపోయే భాగాలు కింద చూపబడ్డాయి.\n\n"
+            "*సూచన: పూర్తి తెలుగు AI సమాధానాలు, క్విజ్‌లు మరియు నోట్స్ కోసం **Teacher Mode → Settings** లో "
+            "ఉచిత **Groq** లేదా **OpenRouter** API కీను నమోదు చేయండి.*"
+        ),
+        "hi": (
+            "**निःशुल्क AI API कुंजी अभी सेट नहीं की गई है** — आपके Google Drive कोर्स फ़ाइलों से मेल खाने वाले अंश नीचे दिखाए गए हैं।\n\n"
+            "*सुझाव: पूर्ण हिंदी AI उत्तर, क्विज़ और नोट्स के लिए **Teacher Mode → Settings** में "
+            "निःशुल्क **Groq** या **OpenRouter** API कुंजी जोड़ें।*"
+        ),
+    }
+    intro = headers.get(language, headers["en"])
+    if not chunks:
+        return intro + "\n\n*(No course materials are indexed yet. Sync a Google Drive folder in Teacher Mode → Settings.)*"
+
+    bullets = [intro, "", f"### Top Matching Excerpts for: *{query}*"]
+    for ch in chunks[:4]:
+        name = ch.get("doc_name") or "Source"
+        unit = f" ({ch['unit_label']})" if ch.get("unit_label") else ""
+        excerpt = (ch.get("content") or "").strip()[:480]
+        bullets.append(f"\n**[{name}]{unit}**\n> {excerpt}")
+    return "\n".join(bullets)

@@ -1,0 +1,235 @@
+"""Document text extraction and smart chunking utilities.
+
+Supports .docx (pure stdlib zip/XML so embedded images are skipped cleanly),
+.pdf (pypdf), .xlsx (openpyxl), .csv, .txt, .md, .json, and .html.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+import xml.etree.ElementTree as ET
+import zipfile
+from typing import Iterable
+
+from bs4 import BeautifulSoup
+from openpyxl import load_workbook
+from pypdf import PdfReader
+
+WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".xls", ".csv", ".txt", ".md", ".json", ".html", ".htm"}
+
+
+def detect_unit_label(filename: str) -> str:
+    """Infer a concise human-friendly unit or category label from a filename."""
+    stem = re.sub(r"\.[^.]+$", "", filename).strip()
+    m = re.search(r"unit[\s._-]*(\d+(?:\.\d+)?)", stem, re.IGNORECASE)
+    if m:
+        return f"Unit {m.group(1)}"
+    m = re.search(r"chapter[\s._-]*(\d+(?:\.\d+)?)", stem, re.IGNORECASE)
+    if m:
+        return f"Chapter {m.group(1)}"
+    m = re.search(r"module[\s._-]*(\d+(?:\.\d+)?)", stem, re.IGNORECASE)
+    if m:
+        return f"Module {m.group(1)}"
+    lower = stem.lower()
+    if "syllabus" in lower:
+        return "Syllabus"
+    if "lab" in lower or "experiment" in lower:
+        return "Lab / Practical"
+    if "important" in lower or "question" in lower or "exam" in lower or "quiz" in lower:
+        return "Question Bank"
+    clean = re.sub(r"[_-]+", " ", stem).strip()
+    return clean[:32] if clean else "General"
+
+
+def _extract_docx_bytes(data: bytes) -> str:
+    """Extract paragraphs, headings, and tables from a .docx byte buffer without reading media."""
+    blocks: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        names = set(zf.namelist())
+        if "word/document.xml" not in names:
+            raise ValueError("Invalid .docx archive (missing word/document.xml)")
+        xml_bytes = zf.read("word/document.xml")
+
+    root = ET.fromstring(xml_bytes)
+    body = root.find(f"{WORD_NS}body")
+    if body is None:
+        return ""
+
+    def para_text(p_elem: ET.Element) -> str:
+        parts: list[str] = []
+        for elem in p_elem.iter():
+            if elem.tag == f"{WORD_NS}t" and elem.text:
+                parts.append(elem.text)
+            elif elem.tag == f"{WORD_NS}tab":
+                parts.append("\t")
+            elif elem.tag == f"{WORD_NS}br":
+                parts.append("\n")
+        return re.sub(r"[ \t]+", " ", "".join(parts)).strip()
+
+    for child in body:
+        if child.tag == f"{WORD_NS}p":
+            txt = para_text(child)
+            if txt:
+                blocks.append(txt)
+        elif child.tag == f"{WORD_NS}tbl":
+            row_lines: list[str] = []
+            for tr in child.findall(f"{WORD_NS}tr"):
+                cells: list[str] = []
+                for tc in tr.findall(f"{WORD_NS}tc"):
+                    cell_parts = [para_text(p) for p in tc.findall(f".//{WORD_NS}p")]
+                    cells.append(" ".join(cp for cp in cell_parts if cp))
+                if any(cells):
+                    row_lines.append(" | ".join(cells))
+            if row_lines:
+                blocks.append("\n".join(row_lines))
+
+    return "\n\n".join(blocks)
+
+
+def _extract_pdf_bytes(data: bytes) -> str:
+    reader = PdfReader(io.BytesIO(data))
+    pages: list[str] = []
+    for idx, page in enumerate(reader.pages):
+        try:
+            text = (page.extract_text() or "").strip()
+        except Exception:
+            text = ""
+        if text:
+            pages.append(f"[Page {idx + 1}]\n{text}")
+    return "\n\n".join(pages)
+
+
+def _extract_xlsx_bytes(data: bytes) -> str:
+    wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
+    sections: list[str] = []
+    try:
+        for sheet_name in wb.sheetnames:
+            ws = wb[sheet_name]
+            lines: list[str] = []
+            for row in ws.iter_rows(values_only=True):
+                vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                if vals:
+                    lines.append(" | ".join(vals))
+            if lines:
+                sections.append(f"Sheet: {sheet_name}\n" + "\n".join(lines))
+    finally:
+        wb.close()
+    return "\n\n".join(sections)
+
+
+def _extract_csv_bytes(data: bytes) -> str:
+    text = data.decode("utf-8", errors="replace")
+    reader = csv.reader(io.StringIO(text))
+    lines = [" | ".join(cell.strip() for cell in row) for row in reader if any(c.strip() for c in row)]
+    return "\n".join(lines)
+
+
+def _extract_html_bytes(data: bytes) -> str:
+    soup = BeautifulSoup(data.decode("utf-8", errors="replace"), "html.parser")
+    for tag in soup(["script", "style", "noscript"]):
+        tag.decompose()
+    return soup.get_text(separator="\n", strip=True)
+
+
+def extract_text_from_bytes(data: bytes, filename: str, mime_type: str | None = None) -> str:
+    """Extract clean readable text from supported academic document formats."""
+    lower_name = (filename or "").lower()
+    mime = (mime_type or "").lower()
+
+    if lower_name.endswith(".docx") or "wordprocessingml" in mime:
+        raw = _extract_docx_bytes(data)
+    elif lower_name.endswith(".pdf") or mime == "application/pdf":
+        raw = _extract_pdf_bytes(data)
+    elif lower_name.endswith(".xlsx") or "spreadsheetml" in mime:
+        raw = _extract_xlsx_bytes(data)
+    elif lower_name.endswith(".csv") or mime == "text/csv":
+        raw = _extract_csv_bytes(data)
+    elif lower_name.endswith((".html", ".htm")) or mime == "text/html":
+        raw = _extract_html_bytes(data)
+    else:
+        # Check if payload is actually a PDF or ZIP-based docx even without extension
+        if data[:4] == b"%PDF":
+            raw = _extract_pdf_bytes(data)
+        elif data[:2] == b"PK":
+            try:
+                raw = _extract_docx_bytes(data)
+            except Exception:
+                raw = _extract_xlsx_bytes(data)
+        else:
+            raw = data.decode("utf-8", errors="replace")
+
+    return normalize_text(raw)
+
+
+def normalize_text(text: str) -> str:
+    """Collapse excessive whitespace while keeping paragraph breaks meaningful."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = text.replace("\u00a0", " ").replace("\ufeff", "")
+    lines = [re.sub(r"[ \t]+", " ", line).strip() for line in text.split("\n")]
+    joined = "\n".join(lines)
+    joined = re.sub(r"\n{3,}", "\n\n", joined)
+    return joined.strip()
+
+
+def _split_long_paragraph(paragraph: str, max_chars: int) -> Iterable[str]:
+    """Split an oversized paragraph on sentence boundaries if possible."""
+    sentences = re.split(r"(?<=[.!?।])\s+", paragraph)
+    buf = ""
+    for sent in sentences:
+        if len(sent) > max_chars:
+            if buf:
+                yield buf.strip()
+                buf = ""
+            for i in range(0, len(sent), max_chars):
+                yield sent[i : i + max_chars].strip()
+        elif len(buf) + len(sent) + 1 <= max_chars:
+            buf = f"{buf} {sent}".strip() if buf else sent
+        else:
+            if buf:
+                yield buf.strip()
+            buf = sent
+    if buf:
+        yield buf.strip()
+
+
+def chunk_text(text: str, max_chars: int = 950, overlap_chars: int = 160) -> list[str]:
+    """Split document text into overlapping chunks optimized for BM25 retrieval."""
+    cleaned = normalize_text(text)
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    paragraphs = [p.strip() for p in cleaned.split("\n\n") if p.strip()]
+    pieces: list[str] = []
+    for p in paragraphs:
+        if len(p) <= max_chars:
+            pieces.append(p)
+        else:
+            pieces.extend(_split_long_paragraph(p, max_chars))
+
+    chunks: list[str] = []
+    current = ""
+    for piece in pieces:
+        candidate = f"{current}\n\n{piece}" if current else piece
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current.strip())
+                tail = current[-overlap_chars:].strip()
+                # Try to start overlap at a word boundary
+                sp = tail.find(" ")
+                if sp > 0 and len(tail) - sp > 40:
+                    tail = tail[sp + 1 :]
+                current = f"{tail}\n\n{piece}" if tail else piece
+            else:
+                current = piece
+    if current:
+        chunks.append(current.strip())
+
+    # Filter out tiny noise chunks
+    return [c for c in chunks if len(c) >= 25] or [cleaned[:max_chars]]

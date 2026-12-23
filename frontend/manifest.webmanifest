@@ -1,0 +1,45 @@
+{
+  "name": "VidyaAI — Academic Study & Teaching Agent",
+  "short_name": "VidyaAI",
+  "description": "Multilingual (English, Telugu, Hindi) AI chatbot for students and teachers grounded in your Google Drive course materials.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#FAF9F6",
+  "theme_color": "#0F6B5E",
+  "icons": [
+    {
+      "src": "/static/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/static/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Ask Tutor",
+      "url": "/?mode=student&view=chat",
+      "description": "Open grounded student Q&A chat"
+    },
+    {
+      "name": "Take Quiz",
+      "url": "/?mode=student&view=quiz",
+      "description": "Practice interactive quizzes"
+    },
+    {
+      "name": "Teacher Studio",
+      "url": "/?mode=teacher&view=studio",
+      "description": "Generate notes, diaries, plans & quizzes"
+    }
+  ]
+}

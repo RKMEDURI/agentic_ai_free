@@ -1,0 +1,184 @@
+"""Unit and FastAPI integration tests for VidyaAI."""
+
+from __future__ import annotations
+
+import io
+import zipfile
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend import storage
+from backend.drive_sync import parse_drive_folder_id
+from backend.extractor import chunk_text, detect_unit_label, extract_text_from_bytes
+from backend.llm import build_chat_system_prompt, parse_quiz_json, quiz_to_markdown
+from backend.main import app
+from backend.rag import retrieve_chunks
+
+
+@pytest.fixture()
+def client(tmp_path, monkeypatch):
+    """Provide a FastAPI TestClient backed by an isolated temporary SQLite DB."""
+    monkeypatch.setattr(storage, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test_vidyaai.db")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("DEFAULT_DRIVE_FOLDER_ID", raising=False)
+    storage.init_db()
+    with TestClient(app) as tc:
+        yield tc
+
+
+def _make_sample_docx(paragraphs: list[str]) -> bytes:
+    body = "".join(
+        f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paragraphs
+    )
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body>{body}</w:body></w:document>"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("word/document.xml", xml.encode("utf-8"))
+        # Simulate embedded image payload that extractor should safely ignore
+        zf.writestr("word/media/image1.png", b"\x89PNG\r\n\x1a\n" + b"0" * 512)
+    return buf.getvalue()
+
+
+def test_parse_drive_folder_id_formats():
+    assert parse_drive_folder_id("https://drive.google.com/drive/folders/1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4?usp=sharing") == "1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4"
+    assert parse_drive_folder_id("https://drive.google.com/drive/u/0/folders/1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4") == "1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4"
+    assert parse_drive_folder_id("https://drive.google.com/open?id=1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4") == "1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4"
+    assert parse_drive_folder_id("1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4") == "1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4"
+    with pytest.raises(ValueError):
+        parse_drive_folder_id("https://example.com/not-a-drive-folder")
+
+
+def test_detect_unit_label():
+    assert detect_unit_label("Unit-1.1.docx") == "Unit 1.1"
+    assert detect_unit_label("CFOA-Syllabus.pdf") == "Syllabus"
+    assert detect_unit_label("CFOA-Lab-Exercises.pdf") == "Lab / Practical"
+    assert detect_unit_label("Important-Questons.docx") == "Question Bank"
+
+
+def test_docx_extraction_and_chunking():
+    docx_bytes = _make_sample_docx([
+        "Introduction to Number Systems",
+        "The binary number system uses base 2 with digits 0 and 1. " * 20,
+        "The hexadecimal number system uses base 16 with digits 0-9 and A-F. " * 20,
+    ])
+    text = extract_text_from_bytes(docx_bytes, "Unit-1.1.docx")
+    assert "Introduction to Number Systems" in text
+    assert "hexadecimal" in text
+    chunks = chunk_text(text, max_chars=450, overlap_chars=80)
+    assert len(chunks) >= 2
+    assert all(len(c) <= 650 for c in chunks)
+
+
+def test_parse_quiz_json_strips_think_and_fences():
+    raw = """<think>Let me design a binary question.</think>
+```json
+{
+  "title": "Binary Basics Quiz",
+  "questions": [
+    {
+      "type": "mcq",
+      "marks": 2,
+      "question": "What is the base of the binary number system?",
+      "options": ["2", "8", "10", "16"],
+      "answer": "2",
+      "explanation": "Binary uses only digits 0 and 1.",
+      "source": "Unit-1.1.docx",
+    }
+  ],
+}
+```"""
+    quiz = parse_quiz_json(raw)
+    assert quiz["title"] == "Binary Basics Quiz"
+    assert len(quiz["questions"]) == 1
+    assert quiz["total_marks"] == 2
+    md = quiz_to_markdown(quiz)
+    assert "Answer Key & Explanations" in md
+    assert "Unit-1.1.docx" in md
+
+
+def test_multilingual_system_prompts():
+    assert "Telugu" in build_chat_system_prompt("student", "te", "CFOA", True)
+    assert "తెలుగు" in build_chat_system_prompt("student", "te", "CFOA", True)
+    assert "Hindi" in build_chat_system_prompt("teacher", "hi", "CFOA", True)
+    assert "हिन्दी" in build_chat_system_prompt("teacher", "hi", "CFOA", True)
+    assert "STRICTLY" in build_chat_system_prompt("student", "en", "CFOA", True)
+
+
+def test_api_upload_rag_chat_and_settings(client):
+    # Health check
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+    # Upload a sample document
+    content = (
+        "Unit 1.1 Number Systems\n\n"
+        "The decimal number system has radix 10 using digits 0 through 9. "
+        "The binary number system has radix 2 using digits 0 and 1. "
+        "Octal uses radix 8 and hexadecimal uses radix 16."
+    ).encode("utf-8")
+    r_up = client.post(
+        "/api/sources/upload",
+        files={"file": ("Unit-1.1.txt", content, "text/plain")},
+    )
+    assert r_up.status_code == 200
+    doc_id = r_up.json()["document"]["id"]
+    assert r_up.json()["stats"]["indexed_documents"] == 1
+
+    # Verify RAG retrieval
+    hits = retrieve_chunks("What is the radix of binary?")
+    assert len(hits) == 1
+    assert "Unit-1.1.txt" in hits[0]["doc_name"]
+
+    # Offline grounded chat fallback works without API key
+    r_chat = client.post(
+        "/api/chat",
+        json={"message": "What is binary radix?", "mode": "student", "language": "te"},
+    )
+    assert r_chat.status_code == 200
+    data = r_chat.json()
+    assert data["offline"] is True
+    assert "తెలుగు" in data["reply"] or "Groq" in data["reply"]
+    assert data["citations"][0]["name"] == "Unit-1.1.txt"
+
+    # Settings update + Drive URL parsing + masked API key status
+    r_set = client.put(
+        "/api/settings",
+        json={
+            "course_title": "CFOA",
+            "drive_folder_url": "https://drive.google.com/drive/folders/1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4",
+            "llm_provider": "openrouter",
+            "groq_api_key": "gsk_test_dummy_key_not_real",
+        },
+    )
+    assert r_set.status_code == 200
+    cfg = r_set.json()
+    assert cfg["course_title"] == "CFOA"
+    assert cfg["drive_folder_id"] == "1cBlIzNWSb1OeezvRtWa7VS3YpYFdSJW4"
+    assert cfg["llm_provider"] == "openrouter"
+    assert cfg["groq_configured"] is True
+    assert "gsk_test_dummy_key_not_real" not in r_set.text  # never leak raw keys!
+
+    # Optional Teacher PIN protection
+    r_pin = client.put("/api/settings", json={"teacher_pin": "2468"})
+    assert r_pin.status_code == 200
+    assert r_pin.json()["teacher_pin_enabled"] is True
+
+    # Reject delete without PIN
+    assert client.delete(f"/api/sources/{doc_id}").status_code == 403
+    # Allow delete with PIN
+    assert client.delete(f"/api/sources/{doc_id}", headers={"X-Teacher-Pin": "2468"}).status_code == 200
+
+
+def test_pwa_routes_served(client):
+    assert client.get("/").status_code == 200
+    assert "VidyaAI" in client.get("/").text
+    assert client.get("/manifest.webmanifest").status_code == 200
+    assert client.get("/sw.js").status_code == 200
