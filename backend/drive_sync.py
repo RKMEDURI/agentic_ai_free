@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -22,9 +23,18 @@ from .extractor import chunk_text, detect_unit_label, extract_text_from_bytes
 
 logger = logging.getLogger(__name__)
 
+
+def _int_env(name: str, default: int, minimum: int, maximum: int) -> int:
+    try:
+        val = int(os.environ.get(name, "").strip() or default)
+    except ValueError:
+        val = default
+    return max(minimum, min(maximum, val))
+
+
 MAX_FILE_BYTES = 25 * 1024 * 1024  # 25 MB per file cap (keeps free-tier hosts safe)
-MAX_FILES = 60
-MAX_FOLDER_DEPTH = 2
+MAX_FILES = _int_env("MAX_DRIVE_FILES", default=250, minimum=10, maximum=1000)
+MAX_FOLDER_DEPTH = _int_env("MAX_DRIVE_DEPTH", default=4, minimum=1, maximum=8)
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -130,6 +140,8 @@ def _infer_mime_from_url_and_title(href: str, title: str, icon_hint: str) -> tup
         return "application/pdf", False
     if title_lower.endswith(".docx"):
         return "application/vnd.openxmlformats-officedocument.wordprocessingml.document", False
+    if title_lower.endswith(".pptx"):
+        return "application/vnd.openxmlformats-officedocument.presentationml.presentation", False
     if title_lower.endswith(".xlsx"):
         return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", False
     if title_lower.endswith(".csv"):
@@ -200,7 +212,7 @@ async def _list_folder_via_api(
                 )
             )
         page_token = data.get("nextPageToken")
-        if not page_token or len(entries) >= MAX_FILES:
+        if not page_token or len(entries) > MAX_FILES:
             break
 
     return folder_name, entries
@@ -396,7 +408,9 @@ async def _collect_entries(
     api_key: str | None,
     resource_key: str | None = None,
     depth: int = 0,
-) -> tuple[str, list[DriveEntry]]:
+    max_files: int | None = None,
+) -> tuple[str, list[DriveEntry], bool]:
+    limit = MAX_FILES if max_files is None else max_files
     if api_key:
         try:
             folder_name, entries = await _list_folder_via_api(client, folder_id, api_key, resource_key)
@@ -416,22 +430,38 @@ async def _collect_entries(
         folder_name, entries = await _list_folder_public(client, folder_id, resource_key)
 
     files: list[DriveEntry] = []
+    truncated = False
     for entry in entries:
         if entry.is_folder:
-            if depth < MAX_FOLDER_DEPTH and len(files) < MAX_FILES:
+            if depth < MAX_FOLDER_DEPTH:
+                remaining = limit - len(files)
+                if remaining <= 0:
+                    truncated = True
+                    break
                 try:
-                    _, sub_files = await _collect_entries(
-                        client, entry.file_id, api_key, entry.resource_key, depth + 1
+                    _, sub_files, sub_truncated = await _collect_entries(
+                        client,
+                        entry.file_id,
+                        api_key,
+                        entry.resource_key,
+                        depth + 1,
+                        max_files=remaining,
                     )
                     files.extend(sub_files)
+                    if sub_truncated:
+                        truncated = True
                 except Exception as exc:
                     logger.warning("Could not traverse subfolder %s: %s", entry.name, exc)
         else:
+            if len(files) >= limit:
+                truncated = True
+                break
             files.append(entry)
-        if len(files) >= MAX_FILES:
+        if len(files) > limit:
+            truncated = True
             break
 
-    return folder_name, files[:MAX_FILES]
+    return folder_name, files[:limit], truncated
 
 
 async def sync_drive_folder(
@@ -441,10 +471,12 @@ async def sync_drive_folder(
     """Fetch, extract, and chunk all supported files from a Google Drive folder."""
     folder_id, resource_key = parse_drive_folder_ref(folder_url_or_id)
     timeout = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)
-    semaphore = asyncio.Semaphore(4)
+    semaphore = asyncio.Semaphore(6)
 
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        folder_name, entries = await _collect_entries(client, folder_id, api_key, resource_key)
+        folder_name, entries, truncated = await _collect_entries(
+            client, folder_id, api_key, resource_key
+        )
 
         async def process_entry(entry: DriveEntry) -> dict[str, Any]:
             if _should_skip_filename(entry.name):
@@ -537,5 +569,7 @@ async def sync_drive_folder(
         "skipped_count": skipped,
         "error_count": errors,
         "total_chunks": total_chunks,
+        "truncated": truncated,
+        "max_files": MAX_FILES,
         "documents": docs,
     }

@@ -432,6 +432,8 @@ async def api_sync_drive(
         "skipped_count": result["skipped_count"],
         "error_count": result["error_count"],
         "total_chunks": result["total_chunks"],
+        "truncated": bool(result.get("truncated", False)),
+        "max_files": int(result.get("max_files", 250)),
         "documents": summary_docs,
         "stats": get_corpus_stats(),
     }

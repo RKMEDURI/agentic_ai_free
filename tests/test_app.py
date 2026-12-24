@@ -545,6 +545,124 @@ def test_curricular_plan_xlsx_exact_template(client):
     assert ws.cell(row=6, column=11).value == "=SUM(K4:K5)"
 
 
+def test_pptx_extraction_and_slide_ordering():
+    import zipfile
+
+    from backend.extractor import extract_text_from_bytes
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "ppt/slides/slide10.xml",
+            (
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody>"
+                "<a:p><a:r><a:t>Conclusion and Summary</a:t></a:r></a:p>"
+                "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+            ),
+        )
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            (
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody>"
+                "<a:p><a:r><a:t>Kruskal's Minimum Spanning Tree</a:t></a:r></a:p>"
+                "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+            ),
+        )
+        zf.writestr(
+            "ppt/slides/slide2.xml",
+            (
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody>"
+                "<a:p><a:r><a:t>Sort edges by weight</a:t></a:r></a:p>"
+                "</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+            ),
+        )
+        zf.writestr(
+            "ppt/notesSlides/notesSlide1.xml",
+            (
+                '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody>"
+                "<a:p><a:r><a:t>Explain greedy cycle detection.</a:t></a:r></a:p>"
+                "</p:txBody></p:sp></p:spTree></p:cSld></p:notes>"
+            ),
+        )
+        # Media file should be ignored cleanly
+        zf.writestr("ppt/media/image1.png", b"\x89PNG\r\n\x1a\n")
+
+    raw = buf.getvalue()
+    text = extract_text_from_bytes(raw, "Kruskal.pptx")
+    i1 = text.index("[Slide 1]")
+    i2 = text.index("[Slide 2]")
+    i10 = text.index("[Slide 10]")
+    assert i1 < i2 < i10
+    assert "Kruskal's Minimum Spanning Tree" in text
+    assert "Speaker Notes: Explain greedy cycle detection." in text
+    assert "Conclusion and Summary" in text
+
+    # Extensionless PK zip fallback should detect ppt/slides/ and avoid openpyxl error
+    text_no_ext = extract_text_from_bytes(raw, "downloaded_deck", "application/octet-stream")
+    assert "[Slide 1]" in text_no_ext
+
+
+def test_drive_limits_configurable_and_pptx_mime(monkeypatch):
+    from backend.drive_sync import _infer_mime_from_url_and_title, _int_env
+
+    monkeypatch.setenv("TEST_DRIVE_CAP", "500")
+    assert _int_env("TEST_DRIVE_CAP", 250, 10, 1000) == 500
+    monkeypatch.setenv("TEST_DRIVE_CAP", "5000")
+    assert _int_env("TEST_DRIVE_CAP", 250, 10, 1000) == 1000
+    monkeypatch.setenv("TEST_DRIVE_CAP", "3")
+    assert _int_env("TEST_DRIVE_CAP", 250, 10, 1000) == 10
+    monkeypatch.setenv("TEST_DRIVE_CAP", "not-a-number")
+    assert _int_env("TEST_DRIVE_CAP", 250, 10, 1000) == 250
+
+    mime, is_folder = _infer_mime_from_url_and_title("", "Prim's Algorithm.pptx", "")
+    assert not is_folder
+    assert mime == "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+
+
+def test_collect_entries_truncation_flag(monkeypatch):
+    import asyncio
+
+    import backend.drive_sync as ds
+
+    fake_files = [
+        ds.DriveEntry(
+            file_id=f"file-{i}",
+            name=f"doc-{i}.pdf",
+            mime_type="application/pdf",
+            is_folder=False,
+            source_url=f"https://drive.google.com/file/d/file-{i}/view",
+        )
+        for i in range(5)
+    ]
+
+    async def fake_list_public(client, folder_id, resource_key=None):
+        return "Test Folder", fake_files
+
+    monkeypatch.setattr(ds, "_list_folder_public", fake_list_public)
+
+    name, items, truncated = asyncio.run(
+        ds._collect_entries(None, "folder-1234567890", None, max_files=3)
+    )
+    assert name == "Test Folder"
+    assert len(items) == 3
+    assert truncated is True
+
+    _, exact_items, exact_truncated = asyncio.run(
+        ds._collect_entries(None, "folder-1234567890", None, max_files=5)
+    )
+    assert len(exact_items) == 5
+    assert exact_truncated is False
+
+
+
 
 
 

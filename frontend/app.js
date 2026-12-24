@@ -42,7 +42,7 @@
       .replace(/'/g, '&#39;');
   }
 
-  function showToast(message, kind = '') {
+  function showToast(message, kind = '', durationMs = 3600) {
     const container = $('#toast-container');
     const el = document.createElement('div');
     el.className = `toast ${kind}`;
@@ -52,7 +52,7 @@
       el.style.opacity = '0';
       el.style.transition = 'opacity 0.25s ease';
       setTimeout(() => el.remove(), 260);
-    }, 3600);
+    }, durationMs);
   }
 
   function formatBytes(bytes) {
@@ -1472,6 +1472,14 @@
         body: JSON.stringify({ folder_url: url }),
       });
       showToast(`Synced "${res.folder_name}": ${res.indexed_count} files (${res.total_chunks} passages)!`, 'success');
+      if (res.truncated) {
+        const cap = res.max_files || 250;
+        showToast(
+          `Folder exceeded ${cap} files — only the first ${cap} were scanned. Sync a single course subfolder or raise MAX_DRIVE_FILES.`,
+          'warning',
+          8500
+        );
+      }
       await loadConfig();
       await loadSources();
     } catch (err) {

@@ -10,7 +10,7 @@ A multilingual (**English · తెలుగు · हिन्दी**), mobile
   - **Interactive Quiz Practice** (MCQs, True/False, Fill-in-the-Blank, Short Answer, Long Essay, Match Pairs) with instant grading, optional timer, explanations, and score summary.
   - **Voice input & Read aloud** in English (`en-IN`), Telugu (`te-IN`), and Hindi (`hi-IN`).
 - **Teacher Mode**
-  - **Configurable Google Drive Course Source** in Settings — paste any *"Anyone with the link → Viewer"* Drive folder URL or ID and sync directly (**no Google OAuth login needed**; optional Drive API v3 key supported too). Also supports direct file uploads (`.pdf`, `.docx`, `.xlsx`, `.csv`, `.txt`, `.md`).
+  - **Configurable Google Drive Course Source** in Settings — paste any *"Anyone with the link → Viewer"* Drive folder URL or ID and sync directly (**no Google OAuth login needed**; optional Drive API v3 key supported too). Supports up to `250` files / depth `4` by default (configurable via `MAX_DRIVE_FILES` and `MAX_DRIVE_DEPTH`). Also supports direct file uploads (`.pdf`, `.docx`, `.pptx`, `.xlsx`, `.csv`, `.txt`, `.md`).
   - **Quiz & Question Paper Builder** — multi-format, difficulty, marks per question, Bloom's taxonomy level, print Question Paper (without answers) or print Answer Key.
   - **Teacher Academic Studio** — generic academic document agent for:
     - **Teaching Notes**
@@ -76,7 +76,7 @@ vidya-ai/
 ├── backend/
 │   ├── main.py          # FastAPI REST API + static PWA server
 │   ├── drive_sync.py    # Google Drive API v3 + zero-key public folder syncer
-│   ├── extractor.py     # PDF, DOCX, XLSX, CSV, TXT, MD, HTML extraction & chunking
+│   ├── extractor.py     # PDF, DOCX, PPTX, XLSX, CSV, TXT, MD, HTML extraction & chunking
 │   ├── rag.py           # Pure-Python BM25 + unit/filename boost retriever
 │   ├── llm.py           # Groq & OpenRouter client, multilingual prompts, quiz JSON parser
 │   └── storage.py       # SQLite persistence (settings, sources, chunks, artifacts)

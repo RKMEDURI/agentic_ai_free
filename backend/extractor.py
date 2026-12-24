@@ -1,6 +1,6 @@
 """Document text extraction and smart chunking utilities.
 
-Supports .docx (pure stdlib zip/XML so embedded images are skipped cleanly),
+Supports .docx & .pptx (pure stdlib zip/XML so embedded media are skipped cleanly),
 .pdf (pypdf), .xlsx (openpyxl), .csv, .txt, .md, .json, and .html.
 """
 
@@ -18,7 +18,8 @@ from openpyxl import load_workbook
 from pypdf import PdfReader
 
 WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".xls", ".csv", ".txt", ".md", ".json", ".html", ".htm"}
+DRAWING_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".pptx", ".xlsx", ".xls", ".csv", ".txt", ".md", ".json", ".html", ".htm"}
 
 
 def detect_unit_label(filename: str) -> str:
@@ -89,6 +90,56 @@ def _extract_docx_bytes(data: bytes) -> str:
     return "\n\n".join(blocks)
 
 
+def _extract_pptx_bytes(data: bytes) -> str:
+    """Extract ordered slide text and speaker notes from a .pptx byte buffer without reading media."""
+    sections: list[str] = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        names = zf.namelist()
+        slide_entries: list[tuple[int, str]] = []
+        notes_by_num: dict[int, str] = {}
+        for name in names:
+            sm = re.match(r"^ppt/slides/slide(\d+)\.xml$", name)
+            if sm:
+                slide_entries.append((int(sm.group(1)), name))
+                continue
+            nm = re.match(r"^ppt/notesSlides/notesSlide(\d+)\.xml$", name)
+            if nm:
+                notes_by_num[int(nm.group(1))] = name
+
+        if not slide_entries:
+            raise ValueError("Invalid .pptx archive (no ppt/slides/slide*.xml found)")
+
+        slide_entries.sort(key=lambda pair: pair[0])
+
+        def _extract_drawing_text(xml_bytes: bytes) -> str:
+            root = ET.fromstring(xml_bytes)
+            lines: list[str] = []
+            for p_elem in root.iter(f"{DRAWING_NS}p"):
+                parts = [t.text for t in p_elem.iter(f"{DRAWING_NS}t") if t.text]
+                line = re.sub(r"[ \t]+", " ", "".join(parts)).strip()
+                if line:
+                    lines.append(line)
+            return "\n".join(lines)
+
+        for slide_num, slide_path in slide_entries:
+            slide_text = _extract_drawing_text(zf.read(slide_path))
+            note_text = ""
+            if slide_num in notes_by_num:
+                try:
+                    note_text = _extract_drawing_text(zf.read(notes_by_num[slide_num]))
+                except Exception:
+                    note_text = ""
+            parts = []
+            if slide_text:
+                parts.append(slide_text)
+            if note_text and note_text != str(slide_num):
+                parts.append(f"Speaker Notes: {note_text}")
+            if parts:
+                sections.append(f"[Slide {slide_num}]\n" + "\n".join(parts))
+
+    return "\n\n".join(sections)
+
+
 def _extract_pdf_bytes(data: bytes) -> str:
     reader = PdfReader(io.BytesIO(data))
     pages: list[str] = []
@@ -141,6 +192,8 @@ def extract_text_from_bytes(data: bytes, filename: str, mime_type: str | None = 
 
     if lower_name.endswith(".docx") or "wordprocessingml" in mime:
         raw = _extract_docx_bytes(data)
+    elif lower_name.endswith(".pptx") or "presentationml" in mime:
+        raw = _extract_pptx_bytes(data)
     elif lower_name.endswith(".pdf") or mime == "application/pdf":
         raw = _extract_pdf_bytes(data)
     elif lower_name.endswith(".xlsx") or "spreadsheetml" in mime:
@@ -150,13 +203,17 @@ def extract_text_from_bytes(data: bytes, filename: str, mime_type: str | None = 
     elif lower_name.endswith((".html", ".htm")) or mime == "text/html":
         raw = _extract_html_bytes(data)
     else:
-        # Check if payload is actually a PDF or ZIP-based docx even without extension
+        # Check if payload is actually a PDF or OOXML zip archive even without extension
         if data[:4] == b"%PDF":
             raw = _extract_pdf_bytes(data)
         elif data[:2] == b"PK":
-            try:
+            with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                member_names = set(zf.namelist())
+            if "word/document.xml" in member_names:
                 raw = _extract_docx_bytes(data)
-            except Exception:
+            elif any(m.startswith("ppt/slides/") for m in member_names):
+                raw = _extract_pptx_bytes(data)
+            else:
                 raw = _extract_xlsx_bytes(data)
         else:
             raw = data.decode("utf-8", errors="replace")
