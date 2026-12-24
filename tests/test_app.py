@@ -913,6 +913,125 @@ def test_groq_reasoning_effort_low_and_combined_errors(monkeypatch):
         assert "openrouter (openrouter/free)" in msg
 
 
+def test_compact_diary_assembly_and_excel_export(client):
+    from openpyxl import load_workbook
+
+    from backend.schedule import assemble_teaching_diary_markdown, parse_compact_diary_rows
+
+    sessions = [
+        {"session": "1", "date": "2026-07-13", "day": "Mon", "slot": "13:25-14:10"},
+        {"session": "2", "date": "2026-07-16", "day": "Thu", "slot": "13:25-14:10"},
+        {"session": "3", "date": "2026-07-18", "day": "Sat", "slot": "15:45-16:30"},
+        {"session": "4", "date": "2026-07-20", "day": "Mon", "slot": "13:25-14:10"},
+    ]
+    skipped = [{"date": "2026-07-15", "day": "Wed", "reason": "Faculty Workshop (OD)"}]
+    llm_compact = (
+        "1 | Unit 1 | 1.1 Intro to Data Science | Lecture & PPT | Concept check\n"
+        "2 | Unit 1 | 1.2 Data Science Lifecycle | Whiteboard diagram | 5-Q quiz\n"
+        "3 | Unit 2 | 2.1 Data Wrangling Basics | Live Python demo | Hands-on lab\n"
+        "4 | Unit 2 | 2.2 Missing Value Handling | Case study | Practice sheet\n"
+    )
+    parsed = parse_compact_diary_rows(llm_compact, expected_count=4)
+    assert len(parsed) == 4
+    assert parsed[3]["unit"] == "Unit 2"
+
+    # Full 9-column table line also parses cleanly; truncated row without topic is ignored
+    full_line = (
+        "| 1 | 2026-07-13 | Mon | 13:25-14:10 | Unit 1 | Intro | Lecture | Quiz | Planned |\n"
+        "| 2 | 2026-07-16 | Thu | 13:25-14:10 | Unit"
+    )
+    parsed_full = parse_compact_diary_rows(full_line, expected_count=2)
+    assert list(parsed_full.keys()) == [1]
+
+    md = assemble_teaching_diary_markdown(
+        title="Data Science Teaching Diary",
+        sessions=sessions,
+        skipped=skipped,
+        llm_text=llm_compact,
+        course_title="Data Science",
+    )
+    assert "## Teaching Diary" in md
+    assert "| 1 | 2026-07-13 | Mon | 13:25-14:10 | Unit 1 | 1.1 Intro to Data Science |" in md
+    assert "| 4 | 2026-07-20 | Mon | 13:25-14:10 | Unit 2 | 2.2 Missing Value Handling |" in md
+    assert "## Excluded Holidays & OD Days" in md
+    assert "Faculty Workshop (OD)" in md
+    assert "## Unit-wise Summary" in md
+    assert "| Unit 1 |" in md and "| 2 |" in md
+
+    resp = client.post(
+        "/api/export/xlsx",
+        json={"title": "Data Science Diary", "markdown": md, "doc_type": "teaching_diary"},
+    )
+    assert resp.status_code == 200
+    wb = load_workbook(io.BytesIO(resp.content))
+    assert "Teaching Diary" in wb.sheetnames
+    assert "Excluded Holidays" in " ".join(wb.sheetnames)
+
+
+def test_reject_truncated_and_provider_reasoning_flags(monkeypatch):
+    import asyncio
+
+    import httpx
+    import backend.llm as llm
+
+    seen = []
+
+    class FakeResp:
+        def __init__(self, status_code, data):
+            self.status_code = status_code
+            self._data = data
+            self.text = str(data)
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            seen.append(dict(json or {}))
+            if json.get("model") == "qwen/qwen3.8-27b":
+                return FakeResp(200, {"choices": [{"message": {"content": "| 1 | Unit"}, "finish_reason": "length"}]})
+            return FakeResp(200, {"choices": [{"message": {"content": "complete"}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+
+    try:
+        asyncio.run(
+            llm._call_provider(
+                "groq",
+                "gsk_test",
+                "qwen/qwen3.8-27b",
+                [{"role": "user", "content": "hi"}],
+                reject_truncated=True,
+            )
+        )
+        assert False, "Expected truncation error"
+    except RuntimeError as exc:
+        assert "truncated" in str(exc).lower()
+    assert seen[0].get("reasoning_effort") == "none"
+
+    out = asyncio.run(
+        llm._call_provider(
+            "openrouter",
+            "sk-or-test",
+            "google/gemma-4-31b-it:free",
+            [{"role": "user", "content": "hi"}],
+            reject_truncated=True,
+        )
+    )
+    assert out == "complete"
+    assert seen[1].get("reasoning") == {"effort": "low"}
+
+
+
 
 
 

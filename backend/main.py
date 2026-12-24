@@ -23,7 +23,12 @@ from .drive_sync import build_folder_url, parse_drive_folder_ref, sync_drive_fol
 from .excel_export import markdown_to_xlsx_bytes
 from .extractor import chunk_text, detect_unit_label, extract_text_from_bytes
 from .latex_utils import convert_latex_in_text
-from .schedule import build_teaching_calendar_summary, build_weekly_plan_schedule
+from .schedule import (
+    assemble_teaching_diary_markdown,
+    build_teaching_calendar_summary,
+    build_weekly_plan_schedule,
+    parse_compact_diary_rows,
+)
 from .llm import (
     LLMNotConfiguredError,
     PROVIDER_CONFIGS,
@@ -896,7 +901,8 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
 
     # Structured schedule assembly for Teaching Diary & 16-18 week Curricular Plan
     diary_schedule_block = ""
-    diary_session_count = 0
+    diary_sessions: list[dict[str, str]] = []
+    diary_skipped: list[dict[str, str]] = []
     if is_ordered_plan:
         parts: list[str] = []
         if payload.syllabus_doc_ids:
@@ -933,20 +939,23 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
                 class_days=payload.class_days,
                 non_working_text=combined_holidays,
             )
-            diary_session_count = int(cal.get("session_count") or 0)
-            if cal["prompt_block"]:
-                concise_note = (
-                    f"\n(Note: {diary_session_count} sessions — keep each table cell concise so all rows complete cleanly.)\n"
-                    if diary_session_count >= 35
-                    else ""
+            diary_sessions = cal.get("sessions") or []
+            diary_skipped = cal.get("skipped") or []
+            if diary_sessions:
+                parts.append(
+                    f"### SESSION COUNT\nTotal valid teaching sessions to plan: {len(diary_sessions)} "
+                    f"(numbered 1 through {len(diary_sessions)}). Dates, weekdays, periods, and holidays "
+                    "will be attached automatically — output ONLY the session plan lines in ascending Unit order."
                 )
-                parts.append(f"### COMPUTED WORKING CALENDAR{concise_note}\n{cal['prompt_block']}")
+            elif cal["prompt_block"]:
+                parts.append(f"### COMPUTED WORKING CALENDAR\n{cal['prompt_block']}")
 
-        if hol_file_text or payload.non_working_days_text.strip():
+        if not diary_sessions and (hol_file_text or payload.non_working_days_text.strip()):
             raw_hol = "\n\n".join(p for p in [payload.non_working_days_text.strip(), hol_file_text] if p)
             parts.append(f"### RAW HOLIDAYS / NON-WORKING / ON-DUTY NOTES\n{raw_hol}")
         diary_schedule_block = "\n\n".join(parts)
 
+    compact_count = len(diary_sessions) if (is_diary and diary_sessions) else 0
     messages = build_document_prompts(
         doc_type=payload.doc_type,
         title=payload.title,
@@ -959,14 +968,30 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         course_title=course_title,
         context_block=context_block,
         diary_schedule_block=diary_schedule_block,
+        compact_diary_count=compact_count,
     )
 
     if is_diary:
-        max_tokens = min(7000, max(4800, diary_session_count * 85 + 1000))
+        max_tokens = min(6500, max(3800, compact_count * 65 + 1200)) if compact_count else 5500
     elif is_curricular:
         max_tokens = 5500
     else:
         max_tokens = 4096
+
+    validator = None
+    if compact_count > 0:
+        min_required = max(1, min(compact_count, int(compact_count * 0.7)))
+
+        def _validate_diary(raw_text: str) -> dict[int, dict[str, str]]:
+            parsed_rows = parse_compact_diary_rows(raw_text, expected_count=compact_count)
+            if len(parsed_rows) < min_required:
+                raise ValueError(
+                    f"Model returned only {len(parsed_rows)} of {compact_count} teaching diary sessions."
+                )
+            return parsed_rows
+
+        validator = _validate_diary
+
     try:
         res = await generate_text(
             messages,
@@ -976,6 +1001,8 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
             openrouter_api_key=cfg["openrouter_api_key"],
             temperature=0.35,
             max_tokens=max_tokens,
+            reject_truncated=is_ordered_plan,
+            validator=validator,
             total_budget_seconds=78.0,
         )
     except Exception as exc:
@@ -989,6 +1016,18 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
     final_title = payload.title.strip() or f"{doc_label}" + (f" — {payload.topic}" if payload.topic else "")
     source_names = [c["name"] for c in citations if c.get("name")]
 
+    final_markdown = (
+        assemble_teaching_diary_markdown(
+            title=final_title,
+            sessions=diary_sessions,
+            skipped=diary_skipped,
+            llm_text=res["text"],
+            course_title=course_title,
+        )
+        if compact_count > 0
+        else res["text"]
+    )
+
     artifact = None
     if payload.save_to_library:
         artifact = save_artifact(
@@ -998,21 +1037,22 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
             language=payload.language,
             mode="teacher",
             source_names=source_names,
-            content_markdown=res["text"],
+            content_markdown=final_markdown,
             metadata={
                 "custom_type_label": payload.custom_type_label,
                 "duration_or_length": payload.duration_or_length,
                 "audience_level": payload.audience_level,
                 "provider": res["provider"],
                 "model": res["model"],
+                "session_count": compact_count or None,
             },
         )
 
     return {
         "title": final_title,
         "doc_type": payload.doc_type,
-        "markdown": res["text"],
-        "plain_markdown": convert_latex_in_text(res["text"]),
+        "markdown": final_markdown,
+        "plain_markdown": convert_latex_in_text(final_markdown),
         "citations": citations,
         "provider": res["provider"],
         "model": res["model"],

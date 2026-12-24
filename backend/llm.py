@@ -119,6 +119,7 @@ async def _call_provider(
     temperature: float = 0.35,
     max_tokens: int = 2400,
     json_mode: bool = False,
+    reject_truncated: bool = False,
 ) -> str:
     cfg = PROVIDER_CONFIGS[provider]
     headers = {
@@ -138,15 +139,23 @@ async def _call_provider(
     used_model = payload["model"]
     if provider == "groq" and used_model.startswith("openai/gpt-oss-"):
         payload["reasoning_effort"] = "low"
+    elif provider == "groq" and used_model.startswith("qwen/qwen3.8"):
+        payload["reasoning_effort"] = "none"
+    elif provider == "openrouter" and used_model != "openrouter/free":
+        payload["reasoning"] = {"effort": "low"}
     if json_mode and provider == "groq":
         payload["response_format"] = {"type": "json_object"}
 
     timeout = httpx.Timeout(connect=12.0, read=42.0, write=15.0, pool=12.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(cfg["base_url"], headers=headers, json=payload)
-        # If a provider/model rejects reasoning_effort, retry once without it
-        if resp.status_code == 400 and "reasoning_effort" in payload and "reasoning" in resp.text.lower():
+        # If a provider/model rejects reasoning params, retry once without them
+        if resp.status_code == 400 and (
+            ("reasoning_effort" in payload or "reasoning" in payload)
+            and "reasoning" in resp.text.lower()
+        ):
             payload.pop("reasoning_effort", None)
+            payload.pop("reasoning", None)
             resp = await client.post(cfg["base_url"], headers=headers, json=payload)
 
     if resp.status_code != 200:
@@ -172,6 +181,10 @@ async def _call_provider(
         raise RuntimeError(
             f"{cfg['label']} ({model}) returned empty content (finish_reason={finish_reason or 'unknown'})."
         )
+    if reject_truncated and finish_reason == "length":
+        raise RuntimeError(
+            f"{cfg['label']} ({model}) truncated output before finishing (finish_reason=length)."
+        )
     return cleaned
 
 
@@ -185,6 +198,7 @@ async def generate_text(
     temperature: float = 0.35,
     max_tokens: int = 2400,
     json_mode: bool = False,
+    reject_truncated: bool = False,
     validator: Any | None = None,
     total_budget_seconds: float = 75.0,
 ) -> dict[str, Any]:
@@ -250,6 +264,7 @@ async def generate_text(
                 temperature=temperature,
                 max_tokens=max_tokens,
                 json_mode=json_mode,
+                reject_truncated=reject_truncated,
             )
             result: dict[str, Any] = {"text": text, "provider": provider, "model": model}
             if validator is not None:
@@ -906,24 +921,44 @@ def build_document_prompts(
     course_title: str,
     context_block: str,
     diary_schedule_block: str = "",
+    compact_diary_count: int = 0,
 ) -> list[dict[str, str]]:
     lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en"])
     template_guide = DOC_TYPE_TEMPLATES.get(doc_type, DOC_TYPE_TEMPLATES["custom"])
     doc_label = custom_type_label.strip() if doc_type == "custom" and custom_type_label.strip() else doc_type.replace("_", " ").title()
 
-    system_prompt = (
-        f"You are VidyaAI, an expert academic document generator for {course_title}.\n"
-        f"Document Type: {doc_label}\n"
-        f"Structure Guidance: {template_guide}\n"
-        "RULES:\n"
-        "- Ground all factual content in the provided Google Drive course source excerpts.\n"
-        "- Cite source filenames like [Unit-1.1.docx] where appropriate.\n"
-        "- Output clean, polished, print-ready Markdown with clear headings, tables, and bullet points.\n"
-        "- MATH & FORMATTING: Do NOT emit raw LaTeX delimiters like $...$ or commands like \\times, \\rightarrow. "
-        "Use clean printable Unicode math (e.g., (745)₈ = (7 × 8²) + (4 × 8¹) + (5 × 8⁰) = 485₁₀, "
-        "(110101)₂ → 110 101 → (65)₈) so the document exports directly to Microsoft Word and PDF cleanly.\n"
-        f"- LANGUAGE: {lang_rule}"
-    )
+    if doc_type == "teaching_diary" and compact_diary_count > 0:
+        system_prompt = (
+            f"You are VidyaAI, an expert academic planner for {course_title}.\n"
+            f"Produce EXACTLY {compact_diary_count} concise teaching-diary session plan lines — "
+            "ONE single line per session, numbered 1 through "
+            f"{compact_diary_count}, STRICTLY in ascending Unit order (Unit 1 → Unit 2 → Unit 3 → Unit 4 → Unit 5, then Lab/Revision).\n"
+            "EXACT OUTPUT FORMAT (NO headers, NO markdown fences, NO dates, NO commentary — ONLY the pipe-delimited lines):\n"
+            "Session# | Unit | Topic (4–8 words) | Teaching Method & Aids (3–6 words) | Student Activity (3–6 words)\n"
+            "Example:\n"
+            "1 | Unit 1 | 1.1 Introduction to Data Science | Lecture & PPT slides | Think-pair-share\n"
+            "2 | Unit 1 | 1.2 Data Science Lifecycle | Lecture & Whiteboard | 5-Q concept quiz\n"
+            "RULES:\n"
+            "- Output EVERY single session from 1 to "
+            f"{compact_diary_count} without skipping, stopping early, or adding prose.\n"
+            "- Follow the syllabus strictly in ascending Unit order.\n"
+            "- Use plain Unicode math symbols instead of LaTeX ($...$).\n"
+            f"- LANGUAGE: {lang_rule}"
+        )
+    else:
+        system_prompt = (
+            f"You are VidyaAI, an expert academic document generator for {course_title}.\n"
+            f"Document Type: {doc_label}\n"
+            f"Structure Guidance: {template_guide}\n"
+            "RULES:\n"
+            "- Ground all factual content in the provided Google Drive course source excerpts.\n"
+            "- Cite source filenames like [Unit-1.1.docx] where appropriate.\n"
+            "- Output clean, polished, print-ready Markdown with clear headings, tables, and bullet points.\n"
+            "- MATH & FORMATTING: Do NOT emit raw LaTeX delimiters like $...$ or commands like \\times, \\rightarrow. "
+            "Use clean printable Unicode math (e.g., (745)₈ = (7 × 8²) + (4 × 8¹) + (5 × 8⁰) = 485₁₀, "
+            "(110101)₂ → 110 101 → (65)₈) so the document exports directly to Microsoft Word and PDF cleanly.\n"
+            f"- LANGUAGE: {lang_rule}"
+        )
 
     schedule_section = (
         f"\n\nTEACHING DIARY SCHEDULE, TIMETABLE & EXCLUDED DAYS:\n{diary_schedule_block}\n"

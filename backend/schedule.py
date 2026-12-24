@@ -305,3 +305,152 @@ def build_weekly_plan_schedule(
         "prompt_block": "\n".join(lines),
     }
 
+
+def _clean_cell(val: str) -> str:
+    return re.sub(r"\s+", " ", (val or "").replace("|", "/")).strip()
+
+
+def parse_compact_diary_rows(raw_text: str, expected_count: int = 0) -> dict[int, dict[str, str]]:
+    """Parse compact LLM diary lines into {session_num: {unit, topic, method, activity, status}}.
+
+    Supports both:
+    - 5/6-column compact format: ``1 | Unit 1 | Topic | Method & Aids | Activity [| Status]``
+    - Full 9-column Markdown table: ``| 1 | 2026-07-13 | Mon | Time | Unit | Topic | Method | Activity | Status |``
+    """
+    rows: dict[int, dict[str, str]] = {}
+    if not raw_text:
+        return rows
+
+    date_re = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}$|^\d{1,2}[-/]\d{1,2}[-/]\d{4}$")
+    for raw_line in raw_text.replace("\r\n", "\n").splitlines():
+        line = raw_line.strip()
+        if not line or "|" not in line:
+            continue
+        # Strip optional outer pipes and split
+        cells = [_clean_cell(c) for c in line.strip("|").split("|")]
+        if len(cells) < 3:
+            continue
+        # Skip markdown divider rows or header rows
+        if all(re.match(r"^:?-{2,}:?$", c) or not c for c in cells):
+            continue
+        first_num_m = re.match(r"^(?:session\s*)?#?(\d+)$", cells[0], re.IGNORECASE)
+        if not first_num_m:
+            continue
+        s_num = int(first_num_m.group(1))
+        if s_num <= 0 or (expected_count and s_num > expected_count + 5):
+            continue
+
+        # Detect full 9-column table (col 1 looks like a date) vs compact 5/6-column row
+        if date_re.match(cells[1]):
+            if len(cells) < 6:
+                continue
+            unit = cells[4] if len(cells) > 4 else ""
+            topic = cells[5] if len(cells) > 5 else ""
+            method = cells[6] if len(cells) > 6 else ""
+            activity = cells[7] if len(cells) > 7 else ""
+            status = cells[8] if len(cells) > 8 else "Planned"
+        else:
+            unit = cells[1] if len(cells) > 1 else ""
+            topic = cells[2] if len(cells) > 2 else ""
+            method = cells[3] if len(cells) > 3 else ""
+            activity = cells[4] if len(cells) > 4 else ""
+            status = cells[5] if len(cells) > 5 else "Planned"
+
+        if not topic:
+            continue
+        rows[s_num] = {
+            "unit": unit or "General",
+            "topic": topic,
+            "method": method or "Lecture & Discussion",
+            "activity": activity or "Q&A / Practice",
+            "status": status or "Planned",
+        }
+    return rows
+
+
+def assemble_teaching_diary_markdown(
+    *,
+    title: str,
+    sessions: list[dict[str, str]],
+    skipped: list[dict[str, str]],
+    llm_text: str,
+    course_title: str = "",
+) -> str:
+    """Deterministically build a complete 9-column Excel-ready Teaching Diary Markdown document."""
+    parsed = parse_compact_diary_rows(llm_text, expected_count=len(sessions))
+    date_span = ""
+    if sessions:
+        date_span = f"*{sessions[0]['date']} to {sessions[-1]['date']} · {len(sessions)} sessions · {len(skipped)} holiday/OD day(s) skipped*"
+
+    lines: list[str] = [f"# {title}"]
+    if course_title and course_title.lower() not in title.lower():
+        lines.append(f"**Course / Subject:** {course_title}")
+    if date_span:
+        lines.append(date_span)
+
+    lines.append("")
+    lines.append("## Teaching Diary")
+    lines.append(
+        "| Session # | Date | Day | Period / Time | Unit | Topic (strictly in Unit order) | Teaching Method & Aids | Student Activity / Assignment | Status / Remarks |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+
+    unit_order: list[str] = []
+    unit_counts: dict[str, int] = {}
+    unit_topics: dict[str, list[str]] = {}
+    last_unit = "Unit 1"
+
+    for idx, s in enumerate(sessions, start=1):
+        s_num = int(s.get("session") or idx)
+        row = parsed.get(s_num) or parsed.get(idx)
+        if row:
+            unit = row["unit"] or last_unit
+            topic = row["topic"]
+            method = row["method"]
+            activity = row["activity"]
+            status = row["status"]
+            last_unit = unit
+        else:
+            unit = last_unit
+            topic = "Revision / Guided Practice & Doubt Clearing"
+            method = "Interactive Review"
+            activity = "Short practice problems"
+            status = "Planned"
+
+        if unit not in unit_counts:
+            unit_order.append(unit)
+            unit_counts[unit] = 0
+            unit_topics[unit] = []
+        unit_counts[unit] += 1
+        if len(unit_topics[unit]) < 4 and topic not in unit_topics[unit]:
+            unit_topics[unit].append(topic)
+
+        lines.append(
+            f"| {s_num} | {s['date']} | {s['day']} | {_clean_cell(s.get('slot', 'Scheduled class'))} | "
+            f"{_clean_cell(unit)} | {_clean_cell(topic)} | {_clean_cell(method)} | "
+            f"{_clean_cell(activity)} | {_clean_cell(status)} |"
+        )
+
+    lines.append("")
+    lines.append("## Excluded Holidays & OD Days")
+    if skipped:
+        lines.append("| Date | Day | Reason |")
+        lines.append("| --- | --- | --- |")
+        for sk in skipped:
+            lines.append(f"| {sk['date']} | {sk['day']} | {_clean_cell(sk.get('reason', 'Non-working'))} |")
+    else:
+        lines.append("| Date | Day | Reason |")
+        lines.append("| --- | --- | --- |")
+        lines.append("| — | — | None specified |")
+
+    lines.append("")
+    lines.append("## Unit-wise Summary")
+    lines.append("| Unit | Key Topics | Sessions Planned |")
+    lines.append("| --- | --- | --- |")
+    for u in unit_order:
+        topics_preview = ", ".join(unit_topics[u][:4])
+        lines.append(f"| {_clean_cell(u)} | {_clean_cell(topics_preview)} | {unit_counts[u]} |")
+
+    return "\n".join(lines)
+
+
