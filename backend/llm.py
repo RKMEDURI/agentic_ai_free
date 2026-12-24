@@ -559,21 +559,25 @@ DOC_TYPE_TEMPLATES: dict[str, str] = {
         "Common Student Misconceptions, Key Takeaways/Summary, and Quick Board-Check Questions."
     ),
     "teaching_diary": (
-        "Create a complete, accurate, print-ready Faculty Teaching Diary / Session Log strictly aligned "
+        "Create a complete, accurate, Excel-ready Faculty Teaching Diary / Session Log strictly aligned "
         "with the provided Syllabus, Timetable, and Working Calendar.\n"
-        "Include:\n"
-        "1. Header metadata (Course, Class/Level, Academic Term / Date Range, Total Valid Sessions, Excluded Holidays/OD Days).\n"
-        "2. Main Teaching Diary Table with columns: Session #, Date, Day, Period/Time, Unit & Topic (from Syllabus), "
-        "Teaching Method & Aids, Student Activity / Assignment, Status / Signature.\n"
-        "3. Brief Excluded Non-Working / Holiday / On-Duty (OD) Days summary table so faculty can verify no class was scheduled on those dates.\n"
-        "4. Unit-wise Completion Summary & Faculty Remarks / Reflection section.\n"
-        "CRITICAL: ONLY schedule classes on the exact valid working teaching dates listed in the schedule block; "
-        "NEVER place a class on a listed holiday, non-working day, or on-duty (OD) day."
+        "Include these exact clearly titled Markdown table sections:\n"
+        "1. `## Teaching Diary` — a single clean pipe-delimited Markdown table with columns:\n"
+        "   `| Session # | Date | Day | Period / Time | Unit | Topic (strictly in Unit order) | Teaching Method & Aids | Student Activity / Assignment | Status / Remarks |`\n"
+        "2. `## Excluded Holidays & OD Days` — Markdown table listing every skipped non-working / holiday / on-duty day (`| Date | Day | Reason |`).\n"
+        "3. `## Unit-wise Summary` — Markdown table summarizing hours/sessions per Unit (`| Unit | Key Topics | Sessions Planned |`).\n"
+        "CRITICAL RULES:\n"
+        "- STRICT UNIT ORDER: Progress sequentially from Unit 1 (1.1, 1.2, 1.3, 1.4...) through Unit 2, Unit 3, Unit 4, Unit 5 (and Lab/Practical sessions in syllabus order). NEVER jump ahead to later units or reorder topics out of sequence.\n"
+        "- ONLY schedule classes on the exact valid working teaching dates listed in the schedule block; NEVER place a class on a listed holiday, non-working day, or on-duty (OD) day.\n"
+        "- Keep every table row on a single line (no blank lines inside tables) so it exports cleanly to Excel (.xlsx)."
     ),
     "curricular_plan": (
-        "Create a complete Curricular / Lesson Plan featuring: Course Overview, Course Outcomes (COs), "
-        "Unit-wise/Week-wise Schedule Table (Week, Session, Topic, Pedagogy/Method, Teaching Aid, "
-        "Assessment, Hours, Reference File), Internal Assessment Blueprint, and Reference Materials."
+        "Create a complete, Excel-ready Curricular / Lesson Plan featuring these clearly titled Markdown table sections:\n"
+        "1. `## Course Outcomes` — brief Course Overview & numbered Course Outcomes (CO1–CO5) table (`| CO | Outcome Statement | Bloom's Level |`).\n"
+        "2. `## Curricular Plan` — Unit-wise/Week-wise Schedule table strictly in ascending Unit order (`| Week | Session # | Unit | Topic | Pedagogy / Method | Teaching Aid | Assessment | Hours | Reference File |`).\n"
+        "3. `## Assessment Blueprint` — Internal/External assessment table (`| Component | Units Covered | Weightage | Method |`).\n"
+        "4. `## References` — Reference materials list.\n"
+        "Keep every table row on a single line so it exports cleanly to Excel (.xlsx)."
     ),
     "assignment": (
         "Create a ready-to-distribute Student Assignment Sheet including: Title, Learning Objectives, "

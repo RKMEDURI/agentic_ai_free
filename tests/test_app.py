@@ -411,6 +411,70 @@ def test_groq_fallback_on_deprecated_404(monkeypatch):
     assert attempted == ["qwen/qwen3-32b", "openai/gpt-oss-120b"]
 
 
+def test_xlsx_export_endpoint_multi_sheet(client):
+    from openpyxl import load_workbook
+
+    md = (
+        "# CFOA Teaching Diary\n\n"
+        "Course: CFOA | Term: Jan–Apr 2026\n\n"
+        "## Teaching Diary\n"
+        "| Session # | Date | Day | Period | Unit | Topic |\n"
+        "| --- | --- | --- | --- | --- | --- |\n"
+        "| 1 | 2026-01-06 | Tue | I | Unit 1.1 | $(745)_8 = 485_{10}$ |\n"
+        "| 2 | 2026-01-07 | Wed | I | Unit 1.2 | $(110101)_2 \\rightarrow (65)_8$ |\n\n"
+        "## Excluded Holidays & OD Days\n"
+        "| Date | Day | Reason |\n"
+        "| --- | --- | --- |\n"
+        "| 2026-01-26 | Mon | Republic Day |\n\n"
+        "## Unit-wise Summary\n"
+        "| Unit | Sessions |\n"
+        "| --- | --- |\n"
+        "| Unit 1 | 2 |\n"
+    )
+    resp = client.post(
+        "/api/export/xlsx",
+        json={"title": "CFOA Teaching Diary", "markdown": md, "doc_type": "teaching_diary"},
+    )
+    assert resp.status_code == 200
+    assert "spreadsheetml.sheet" in resp.headers["content-type"]
+
+    wb = load_workbook(io.BytesIO(resp.content))
+    assert "Teaching Diary" in wb.sheetnames
+    assert "Excluded Holidays & OD Days" in wb.sheetnames
+    assert "Unit-wise Summary" in wb.sheetnames
+
+    ws = wb["Teaching Diary"]
+    all_vals = " ".join(str(c.value) for row in ws.iter_rows() for c in row if c.value is not None)
+    assert "(745)₈ = 485₁₀" in all_vals
+    assert "(110101)₂ → (65)₈" in all_vals
+    assert "$" not in all_vals
+
+
+def test_unit_sort_order_for_teaching_diary():
+    from backend.main import _unit_sort_key
+
+    docs = [
+        {"name": "Unit-3.2.docx", "unit_label": "Unit 3.2"},
+        {"name": "CFOA-Lab-Exercises.pdf", "unit_label": "Lab / Practical"},
+        {"name": "Unit-1.10.docx", "unit_label": "Unit 1.10"},
+        {"name": "Unit-1.2.docx", "unit_label": "Unit 1.2"},
+        {"name": "CFOA-Syllabus", "unit_label": "Syllabus"},
+        {"name": "Unit-2.1.docx", "unit_label": "Unit 2.1"},
+        {"name": "Unit-1.1.docx", "unit_label": "Unit 1.1"},
+    ]
+    ordered = [d["name"] for d in sorted(docs, key=_unit_sort_key)]
+    assert ordered == [
+        "CFOA-Syllabus",
+        "Unit-1.1.docx",
+        "Unit-1.2.docx",
+        "Unit-1.10.docx",
+        "Unit-2.1.docx",
+        "Unit-3.2.docx",
+        "CFOA-Lab-Exercises.pdf",
+    ]
+
+
+
 
 
 

@@ -97,6 +97,33 @@
     }
   }
 
+  async function downloadExcelXlsx(title, markdown, docType = '') {
+    try {
+      const resp = await fetch('/api/export/xlsx', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: title || 'VidyaAI Document',
+          markdown: markdown || '',
+          doc_type: docType || '',
+        }),
+      });
+      if (!resp.ok) throw new Error(`Excel export failed (${resp.status})`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${slugify(title)}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('Downloaded Excel (.xlsx)!', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
   /* ---------- LaTeX Math → Printable HTML & Unicode ---------- */
   const LATEX_SYMBOLS = {
     times: '×', div: '÷', cdot: '·', pm: '±', mp: '∓',
@@ -1272,7 +1299,7 @@
         method: 'POST',
         body: JSON.stringify(body),
       });
-      renderDocumentOutput('#studio-output-card', data.title, data.markdown, data.citations);
+      renderDocumentOutput('#studio-output-card', data.title, data.markdown, data.citations, data.doc_type);
       showToast('Document generated & saved to library!', 'success');
     } catch (err) {
       showToast(err.message, 'error');
@@ -1282,8 +1309,9 @@
     }
   }
 
-  function renderDocumentOutput(containerSel, title, markdown, citations = []) {
+  function renderDocumentOutput(containerSel, title, markdown, citations = [], docType = '') {
     const card = $(containerSel);
+    const preferExcel = docType === 'teaching_diary' || docType === 'curricular_plan';
     card.classList.remove('hidden');
     card.innerHTML = `
       <div class="output-toolbar">
@@ -1293,9 +1321,13 @@
         <div class="btn-row no-print">
           <button class="ghost-btn sm" data-act="copy" type="button">${escHtml(t('copyBtn'))}</button>
           <button class="ghost-btn sm" data-act="speak" type="button">${escHtml(t('speakBtn'))}</button>
-          <button class="ghost-btn sm" data-act="docx" type="button">Word (.docx)</button>
+          ${preferExcel
+            ? `<button class="primary-btn sm" data-act="xlsx" type="button">Excel (.xlsx)</button>
+               <button class="ghost-btn sm" data-act="docx" type="button">Word (.docx)</button>`
+            : `<button class="primary-btn sm" data-act="docx" type="button">Word (.docx)</button>
+               <button class="ghost-btn sm" data-act="xlsx" type="button">Excel (.xlsx)</button>`}
           <button class="ghost-btn sm" data-act="md" type="button">${escHtml(t('downloadMd'))}</button>
-          <button class="primary-btn sm" data-act="print" type="button">${escHtml(t('printAnswers').replace(' w/ Answers', '').replace('సమాధానాలతో ', '').replace('उत्तर सहित ', ''))}</button>
+          <button class="ghost-btn sm" data-act="print" type="button">${escHtml(t('printAnswers').replace(' w/ Answers', '').replace('సమాధానాలతో ', '').replace('उत्तर सहित ', ''))}</button>
         </div>
       </div>
       <div class="md-body">${renderMarkdown(markdown)}</div>
@@ -1311,6 +1343,7 @@
       showToast('Copied formatted text to clipboard', 'success');
     });
     card.querySelector('[data-act="speak"]').addEventListener('click', () => speakText(convertLatexToPlain(markdown)));
+    card.querySelector('[data-act="xlsx"]').addEventListener('click', () => downloadExcelXlsx(title, markdown, docType));
     card.querySelector('[data-act="docx"]').addEventListener('click', () => downloadWordDocx(title, markdown));
     card.querySelector('[data-act="md"]').addEventListener('click', () => downloadFile(`${slugify(title)}.md`, convertLatexToPlain(markdown)));
     card.querySelector('[data-act="print"]').addEventListener('click', () => window.print());
@@ -1379,7 +1412,8 @@
         '#library-viewer',
         art.title,
         art.content_markdown,
-        (art.source_names || []).map((n) => ({ name: n }))
+        (art.source_names || []).map((n) => ({ name: n })),
+        art.doc_type
       );
     } catch (err) {
       showToast(err.message, 'error');

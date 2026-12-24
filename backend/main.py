@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from .docx_export import markdown_to_docx_bytes
 from .drive_sync import build_folder_url, parse_drive_folder_ref, sync_drive_folder
+from .excel_export import markdown_to_xlsx_bytes
 from .extractor import chunk_text, detect_unit_label, extract_text_from_bytes
 from .latex_utils import convert_latex_in_text
 from .schedule import build_teaching_calendar_summary
@@ -679,15 +681,53 @@ def _merge_unique_ids(*lists: list[str]) -> list[str]:
     return out
 
 
-def _read_docs_text(doc_ids: list[str], max_per_doc: int = 5000) -> str:
-    blocks: list[str] = []
+class ExcelExportRequest(BaseModel):
+    title: str = "VidyaAI Document"
+    markdown: str = ""
+    doc_type: str = ""
+
+
+def _unit_sort_key(doc: dict[str, Any]) -> tuple[int, int, int, str]:
+    """Sort documents strictly in academic unit order: Syllabus -> Unit 1.1..1.4 -> Unit 2.1 -> ... -> Lab."""
+    name = (doc.get("name") or doc.get("doc_name") or "").strip()
+    unit_lbl = (doc.get("unit_label") or "").strip()
+    hay = f"{unit_lbl} {name}"
+    lower = hay.lower()
+
+    if "syllabus" in lower:
+        return (0, 0, 0, name.lower())
+    m = re.search(r"(?:unit|chapter|module)[\s._-]*(\d+)(?:\.(\d+))?", lower)
+    if m:
+        major = int(m.group(1))
+        minor = int(m.group(2)) if m.group(2) else 0
+        return (1, major, minor, name.lower())
+    if "lab" in lower or "experiment" in lower or "practical" in lower:
+        return (2, 0, 0, name.lower())
+    if "time" in lower and "table" in lower:
+        return (3, 0, 0, name.lower())
+    return (4, 0, 0, name.lower())
+
+
+def _sort_doc_ids_by_unit(doc_ids: list[str]) -> list[str]:
+    docs_with_id = []
     for did in doc_ids:
+        doc = get_document(did)
+        docs_with_id.append((did, _unit_sort_key(doc or {"name": did})))
+    docs_with_id.sort(key=lambda pair: pair[1])
+    return [pair[0] for pair in docs_with_id]
+
+
+def _read_docs_text(doc_ids: list[str], max_per_doc: int = 5000, sort_by_unit: bool = False) -> str:
+    ordered_ids = _sort_doc_ids_by_unit(doc_ids) if sort_by_unit else doc_ids
+    blocks: list[str] = []
+    for did in ordered_ids:
         doc = get_document(did)
         if not doc:
             continue
         txt = get_document_preview(did, max_chars=max_per_doc)
         if txt.strip():
-            blocks.append(f"[{doc['name']}]\n{txt.strip()}")
+            unit = f" | {doc['unit_label']}" if doc.get("unit_label") else ""
+            blocks.append(f"[{doc['name']}{unit}]\n{txt.strip()}")
     return "\n\n---\n\n".join(blocks)
 
 
@@ -696,22 +736,29 @@ def _retrieve_balanced_chunks(
     doc_ids: list[str],
     top_k: int,
     extra_keywords: str,
+    sort_by_unit: bool = False,
 ) -> list[dict[str, Any]]:
     """Retrieve evenly across multiple explicitly selected sources so no selected file is ignored."""
-    if not doc_ids or len(doc_ids) == 1:
-        return retrieve_chunks(
+    ordered_ids = _sort_doc_ids_by_unit(doc_ids) if (sort_by_unit and doc_ids) else doc_ids
+    if not ordered_ids or len(ordered_ids) == 1:
+        chunks = retrieve_chunks(
             query_str,
-            doc_ids=doc_ids or None,
+            doc_ids=ordered_ids or None,
             top_k=top_k,
             extra_keywords=extra_keywords,
         )
-    per_doc_k = max(2, min(5, (top_k + len(doc_ids) - 1) // len(doc_ids)))
-    combined: list[dict[str, Any]] = []
-    for did in doc_ids:
-        combined.extend(
-            retrieve_chunks(query_str, doc_ids=[did], top_k=per_doc_k, extra_keywords=extra_keywords)
-        )
-    return combined[: max(top_k, len(doc_ids) * 2)]
+    else:
+        per_doc_k = max(2, min(5, (top_k + len(ordered_ids) - 1) // len(ordered_ids)))
+        chunks = []
+        for did in ordered_ids:
+            chunks.extend(
+                retrieve_chunks(query_str, doc_ids=[did], top_k=per_doc_k, extra_keywords=extra_keywords)
+            )
+        chunks = chunks[: max(top_k, len(ordered_ids) * 2)]
+
+    if sort_by_unit:
+        chunks.sort(key=lambda ch: (_unit_sort_key(ch), int(ch.get("chunk_index") or 0)))
+    return chunks
 
 
 @app.post("/api/schedule/preview")
@@ -745,6 +792,21 @@ async def api_export_docx(payload: DocxExportRequest) -> Response:
     )
 
 
+@app.post("/api/export/xlsx")
+async def api_export_xlsx(payload: ExcelExportRequest) -> Response:
+    safe_title = (payload.title or "VidyaAI Document").strip()
+    slug = "".join(c if c.isalnum() or c in ("-", "_") else "-" for c in safe_title.lower()).strip("-") or "vidyaai-document"
+    xlsx_bytes = markdown_to_xlsx_bytes(safe_title, payload.markdown, doc_type=payload.doc_type)
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={
+            "Content-Disposition": f'attachment; filename="{slug[:60]}.xlsx"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.post("/api/generate/document")
 async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
     cfg = _effective_provider_config()
@@ -773,6 +835,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
     )
 
     is_diary = payload.doc_type == "teaching_diary"
+    is_ordered_plan = payload.doc_type in ("teaching_diary", "curricular_plan")
     # Avoid duplicating explicitly selected syllabus files in both context_block and syllabus section
     ref_ids = (
         [i for i in payload.source_doc_ids if i not in set(payload.syllabus_doc_ids)]
@@ -780,7 +843,13 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         else _merge_unique_ids(payload.source_doc_ids, payload.syllabus_doc_ids)
     )
     chunks = (
-        _retrieve_balanced_chunks(query_str, ref_ids, top_k=6 if is_diary else 12, extra_keywords=extra_kw)
+        _retrieve_balanced_chunks(
+            query_str,
+            ref_ids,
+            top_k=8 if is_diary else 12,
+            extra_keywords=extra_kw,
+            sort_by_unit=is_ordered_plan,
+        )
         if (not is_diary or ref_ids or not payload.syllabus_doc_ids)
         else []
     )
@@ -807,14 +876,14 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
 
     context_block = format_context_block(chunks, max_total_chars=6500 if is_diary else 12000)
 
-    # Structured Teaching Diary schedule assembly
+    # Structured Teaching Diary schedule assembly (strictly ordered by Unit!)
     diary_schedule_block = ""
     if is_diary:
         parts: list[str] = []
         if payload.syllabus_doc_ids:
-            syl_text = _read_docs_text(payload.syllabus_doc_ids, max_per_doc=4800)
+            syl_text = _read_docs_text(payload.syllabus_doc_ids, max_per_doc=4800, sort_by_unit=True)
             if syl_text:
-                parts.append(f"### SYLLABUS SOURCES\n{syl_text}")
+                parts.append(f"### SYLLABUS SOURCES (IN UNIT ORDER)\n{syl_text}")
 
         tt_file_text = _read_docs_text(payload.timetable_doc_ids, max_per_doc=3000) if payload.timetable_doc_ids else ""
         if payload.timetable_text.strip() or tt_file_text:
