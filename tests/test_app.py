@@ -788,6 +788,63 @@ def test_match_question_normalization_and_markdown():
     assert "1-C, 2-A, 3-B" in md
 
 
+def test_parse_google_error_details():
+    import json
+
+    from backend.drive_sync import _parse_google_error
+
+    api_err = json.dumps({
+        "error": {
+            "code": 403,
+            "message": "The download quota for this file has been exceeded.",
+            "errors": [{"reason": "downloadQuotaExceeded"}],
+        }
+    }).encode("utf-8")
+    reason, msg = _parse_google_error(api_err)
+    assert reason == "downloadQuotaExceeded"
+    assert "download quota" in msg.lower()
+
+    reason2, msg2 = _parse_google_error(b"<html>Too many requests / automated queries</html>")
+    assert reason2 == "rateLimitExceeded"
+    assert "rate limit" in msg2.lower()
+
+
+def test_drive_403_falls_back_to_public_download(monkeypatch):
+    import asyncio
+
+    import backend.drive_sync as ds
+
+    calls = []
+
+    async def fake_download(client, url, params=None, headers=None):
+        calls.append(url)
+        if "googleapis.com/drive/v3/files/" in url:
+            raise ds.DriveDownloadError(403, "API key not valid", "API_KEY_INVALID")
+        if "drive.google.com/uc" in url:
+            raise ds.DriveDownloadError(403, "Blocked", "")
+        if "drive.usercontent.google.com/download" in url:
+            return b"%PDF-1.4 sample content", "application/pdf"
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(ds, "_download_stream_capped", fake_download)
+    entry = ds.DriveEntry(
+        file_id="1NkXoHkzsSKAxj6XcrngUyA8l0j2n8NUX",
+        name="CFOA-Lab-Exercises.pdf",
+        mime_type="application/pdf",
+        is_folder=False,
+        source_url="https://drive.google.com/file/d/1NkXoHkzsSKAxj6XcrngUyA8l0j2n8NUX/view",
+    )
+    api_state = {"skip_api": False, "rate_hits": 0}
+    data, name, mime = asyncio.run(ds._fetch_file_bytes(None, entry, "bad-key", api_state=api_state))
+    assert data.startswith(b"%PDF-1.4")
+    assert name == "CFOA-Lab-Exercises.pdf"
+    assert mime == "application/pdf"
+    # Fatal API key error trips circuit breaker so remaining files skip straight to public download
+    assert api_state["skip_api"] is True
+    assert any("drive.usercontent.google.com" in u for u in calls)
+
+
+
 
 
 

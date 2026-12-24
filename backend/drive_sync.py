@@ -302,6 +302,45 @@ async def _list_folder_public(
     return folder_name, entries
 
 
+class DriveDownloadError(RuntimeError):
+    """HTTP error raised while downloading or exporting a Drive file."""
+
+    def __init__(self, status_code: int, message: str = "", reason: str = ""):
+        self.status_code = status_code
+        self.reason = reason
+        detail = f": {message}" if message else ""
+        super().__init__(f"Download failed (HTTP {status_code}{detail})")
+
+
+def _parse_google_error(body: bytes) -> tuple[str, str]:
+    """Extract (reason, message) from a Google API JSON error payload if present."""
+    if not body:
+        return "", ""
+    text = body[:1200].decode("utf-8", errors="ignore").strip()
+    if not text:
+        return "", ""
+    if text.startswith("{"):
+        try:
+            import json as _json
+
+            payload = _json.loads(text)
+            err = payload.get("error") or {}
+            msg = str(err.get("message") or "").strip()
+            errors = err.get("errors") or []
+            reason = str(errors[0].get("reason") or err.get("status") or "").strip() if errors else str(err.get("status") or "").strip()
+            return reason, msg[:180]
+        except Exception:
+            pass
+    lower = text.lower()
+    if "quota" in lower:
+        return "downloadQuotaExceeded", "Google Drive download quota exceeded"
+    if "too many requests" in lower or "automated queries" in lower:
+        return "rateLimitExceeded", "Google Drive rate limit hit"
+    if "accounts.google.com" in lower or "servicelogin" in lower:
+        return "authRequired", "File requires Google sign-in"
+    return "", ""
+
+
 async def _download_stream_capped(
     client: httpx.AsyncClient,
     url: str,
@@ -319,7 +358,14 @@ async def _download_stream_capped(
         follow_redirects=True,
     ) as resp:
         if resp.status_code != 200:
-            raise RuntimeError(f"Download failed (HTTP {resp.status_code})")
+            err_body = b""
+            try:
+                err_body = await resp.aread()
+            except Exception:
+                pass
+            reason, msg = _parse_google_error(err_body)
+            short_msg = msg or reason
+            raise DriveDownloadError(resp.status_code, short_msg, reason)
         content_type = resp.headers.get("content-type", "")
         content_len = resp.headers.get("content-length")
         if content_len and content_len.isdigit() and int(content_len) > MAX_FILE_BYTES:
@@ -332,54 +378,35 @@ async def _download_stream_capped(
         return bytes(buf), content_type
 
 
-async def _fetch_file_bytes(
+async def _fetch_public_download(
     client: httpx.AsyncClient,
     entry: DriveEntry,
-    api_key: str | None,
-) -> tuple[bytes, str, str]:
-    """Download file content (or export Google Docs/Sheets/Slides).
-
-    Returns (data, effective_filename, effective_mime).
-    """
-    rk_headers: dict[str, str] = {}
-    if entry.resource_key:
-        rk_headers["X-Goog-Drive-Resource-Keys"] = f"{entry.file_id}/{entry.resource_key}"
-
-    # Native Google Docs / Sheets / Slides
-    if entry.mime_type in GOOGLE_EXPORT_MAP:
-        export_tpl, export_mime, ext = GOOGLE_EXPORT_MAP[entry.mime_type]
-        if api_key:
-            url = f"{DRIVE_API_BASE}/files/{entry.file_id}/export"
-            data, _ = await _download_stream_capped(
-                client,
-                url,
-                params={"mimeType": export_mime, "key": api_key},
-                headers=rk_headers,
-            )
-        else:
-            url = export_tpl.format(id=entry.file_id)
-            if entry.resource_key:
-                sep = "&" if "?" in url else "?"
-                url = f"{url}{sep}resourcekey={entry.resource_key}"
-            data, _ = await _download_stream_capped(client, url)
-        eff_name = entry.name if entry.name.lower().endswith(ext) else f"{entry.name}{ext}"
-        return data, eff_name, export_mime
-
-    # Standard binary / document file
-    if api_key:
-        url = f"{DRIVE_API_BASE}/files/{entry.file_id}"
-        data, ctype = await _download_stream_capped(
-            client,
-            url,
-            params={"alt": "media", "key": api_key, "supportsAllDrives": "true"},
-            headers=rk_headers,
-        )
-        return data, entry.name, entry.mime_type or ctype
-
-    # Public download URL
+) -> tuple[bytes, str]:
+    """Download a public link-shared binary file via uc?export=download / drive.usercontent."""
     rk_qs = f"&resourcekey={entry.resource_key}" if entry.resource_key else ""
-    download_url = f"https://drive.google.com/uc?export=download&id={entry.file_id}{rk_qs}"
-    data, ctype = await _download_stream_capped(client, download_url)
+    uc_url = f"https://drive.google.com/uc?export=download&id={entry.file_id}{rk_qs}"
+    usercontent_url = (
+        f"https://drive.usercontent.google.com/download"
+        f"?id={entry.file_id}&export=download&confirm=t{rk_qs}"
+    )
+
+    last_exc: Exception | None = None
+    data = b""
+    ctype = ""
+
+    for attempt, url in enumerate((uc_url, usercontent_url)):
+        try:
+            data, ctype = await _download_stream_capped(client, url)
+            last_exc = None
+            break
+        except DriveDownloadError as exc:
+            last_exc = exc
+            if exc.status_code in (403, 429, 500, 502, 503, 504) and attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
 
     # Check if Google returned an HTML virus-scan warning page for a large file
     if "text/html" in ctype.lower() and b"confirm=" in data[:8192]:
@@ -400,7 +427,107 @@ async def _fetch_file_bytes(
         if "accounts.google.com" in snippet or "servicelogin" in snippet:
             raise ValueError("File requires Google sign-in (make it link-shared).")
 
-    return data, entry.name, entry.mime_type or ctype
+    return data, ctype
+
+
+_FATAL_API_KEY_REASONS = {
+    "keyInvalid",
+    "API_KEY_INVALID",
+    "accessNotConfigured",
+    "ipRefererBlocked",
+    "dailyLimitExceeded",
+    "quotaExceeded",
+    "PERMISSION_DENIED",
+}
+_RATE_LIMIT_REASONS = {
+    "rateLimitExceeded",
+    "userRateLimitExceeded",
+    "RATE_LIMIT_EXCEEDED",
+}
+
+
+async def _fetch_file_bytes(
+    client: httpx.AsyncClient,
+    entry: DriveEntry,
+    api_key: str | None,
+    api_state: dict[str, Any] | None = None,
+) -> tuple[bytes, str, str]:
+    """Download file content (or export Google Docs/Sheets/Slides).
+
+    Falls back cleanly from Drive API v3 to public Drive download/export URLs on HTTP 403/429/5xx.
+    Returns (data, effective_filename, effective_mime).
+    """
+    state = api_state if api_state is not None else {"skip_api": False, "rate_hits": 0}
+    use_api = bool(api_key) and not state.get("skip_api", False)
+    rk_headers: dict[str, str] = {}
+    if entry.resource_key:
+        rk_headers["X-Goog-Drive-Resource-Keys"] = f"{entry.file_id}/{entry.resource_key}"
+
+    def _note_api_failure(exc: Exception) -> None:
+        if isinstance(exc, DriveDownloadError):
+            if exc.reason in _FATAL_API_KEY_REASONS:
+                state["skip_api"] = True
+            elif exc.status_code in (403, 429) and (
+                exc.reason in _RATE_LIMIT_REASONS or exc.status_code == 429 or not exc.reason
+            ):
+                state["rate_hits"] = int(state.get("rate_hits", 0)) + 1
+                if state["rate_hits"] >= 3:
+                    state["skip_api"] = True
+
+    # Native Google Docs / Sheets / Slides
+    if entry.mime_type in GOOGLE_EXPORT_MAP:
+        export_tpl, export_mime, ext = GOOGLE_EXPORT_MAP[entry.mime_type]
+        data: bytes | None = None
+        if use_api:
+            try:
+                url = f"{DRIVE_API_BASE}/files/{entry.file_id}/export"
+                data, _ = await _download_stream_capped(
+                    client,
+                    url,
+                    params={"mimeType": export_mime, "key": api_key},
+                    headers=rk_headers,
+                )
+            except Exception as exc:
+                logger.warning("Drive API export failed for %s (%s); trying public export", entry.name, exc)
+                _note_api_failure(exc)
+        if data is None:
+            url = export_tpl.format(id=entry.file_id)
+            if entry.resource_key:
+                sep = "&" if "?" in url else "?"
+                url = f"{url}{sep}resourcekey={entry.resource_key}"
+            data, _ = await _download_stream_capped(client, url)
+        eff_name = entry.name if entry.name.lower().endswith(ext) else f"{entry.name}{ext}"
+        return data, eff_name, export_mime
+
+    # Standard binary / document file
+    api_err: Exception | None = None
+    if use_api:
+        url = f"{DRIVE_API_BASE}/files/{entry.file_id}"
+        try:
+            data, ctype = await _download_stream_capped(
+                client,
+                url,
+                params={"alt": "media", "key": api_key, "supportsAllDrives": "true"},
+                headers=rk_headers,
+            )
+            return data, entry.name, entry.mime_type or ctype
+        except Exception as exc:
+            api_err = exc
+            _note_api_failure(exc)
+            logger.warning(
+                "Drive API media download failed for %s (%s); falling back to public download",
+                entry.name,
+                exc,
+            )
+
+    try:
+        data, ctype = await _fetch_public_download(client, entry)
+        return data, entry.name, entry.mime_type or ctype
+    except Exception:
+        # Re-raise the public error (or API error if public gave a less informative failure)
+        if api_err is not None and isinstance(api_err, DriveDownloadError) and api_err.reason:
+            raise api_err
+        raise
 
 
 async def _collect_entries(
@@ -477,7 +604,8 @@ async def sync_drive_folder(
     """Fetch, extract, and chunk all supported files from a Google Drive folder."""
     folder_id, resource_key = parse_drive_folder_ref(folder_url_or_id)
     timeout = httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)
-    semaphore = asyncio.Semaphore(6)
+    semaphore = asyncio.Semaphore(4)
+    api_state: dict[str, Any] = {"skip_api": False, "rate_hits": 0}
 
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         folder_name, entries, truncated = await _collect_entries(
@@ -515,7 +643,9 @@ async def sync_drive_folder(
 
             async with semaphore:
                 try:
-                    data, eff_name, eff_mime = await _fetch_file_bytes(client, entry, api_key)
+                    data, eff_name, eff_mime = await _fetch_file_bytes(
+                        client, entry, api_key, api_state=api_state
+                    )
                     text = await asyncio.to_thread(
                         extract_text_from_bytes, data, eff_name, eff_mime
                     )
