@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vidyaai-shell-v8';
+const CACHE_NAME = 'vidyaai-shell-v9';
 const APP_SHELL = [
   '/',
   '/static/styles.css',

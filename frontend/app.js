@@ -26,6 +26,14 @@
       diaryTimetable: new Set(),
       diaryHolidays: new Set(),
     },
+    pickerUI: {},
+    sourcesUI: {
+      filter: '',
+      status: '',
+      viewMode: 'tree',
+      currentFolder: '',
+      collapsed: new Set(),
+    },
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -616,46 +624,358 @@
     }
   }
 
+  /* ---------- Folder Structure & Excel-like Filter Helpers ---------- */
+  function getDocFolderPath(doc) {
+    const raw = String(doc.folder_path || '').trim().replace(/^\/+|\/+$/g, '');
+    if (raw) return raw;
+    if (doc.source_type === 'upload') return 'Uploaded Files';
+    return '';
+  }
+
+  function isDocInFolder(doc, folderPath) {
+    if (!folderPath) return true;
+    const df = getDocFolderPath(doc);
+    return df === folderPath || df.startsWith(`${folderPath}/`);
+  }
+
+  function matchesExcelFilter(doc, rawFilter) {
+    const q = String(rawFilter || '').trim().toLowerCase();
+    if (!q) return true;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const haystack = `${getDocFolderPath(doc)}/${doc.name || ''} ${doc.unit_label || ''}`.toLowerCase();
+    return tokens.every((tok) => haystack.includes(tok));
+  }
+
+  function folderMatchesFilter(folderPath, rawFilter) {
+    const q = String(rawFilter || '').trim().toLowerCase();
+    if (!q) return false;
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const folderLower = String(folderPath || '').toLowerCase();
+    return tokens.every((tok) => folderLower.includes(tok));
+  }
+
+  function getPickerUI(pickerKey) {
+    if (!state.pickerUI[pickerKey]) {
+      state.pickerUI[pickerKey] = { filter: '', currentFolder: '', collapsed: new Set() };
+    }
+    return state.pickerUI[pickerKey];
+  }
+
+  function sortDocsByFolderAndName(docs) {
+    return [...docs].sort((a, b) => {
+      const fa = getDocFolderPath(a);
+      const fb = getDocFolderPath(b);
+      if (fa !== fb) return fa.localeCompare(fb, undefined, { sensitivity: 'base', numeric: true });
+      return String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base', numeric: true });
+    });
+  }
+
+  function getFolderDisplayMap(docs) {
+    const map = new Map(); // folderPath -> docs directly in or under? Keep direct list + all docs list via helper
+    docs.forEach((d) => {
+      const fp = getDocFolderPath(d);
+      if (!map.has(fp)) map.set(fp, []);
+      map.get(fp).push(d);
+    });
+    return map;
+  }
+
+  function getDocsUnderPath(docs, folderPath) {
+    if (!folderPath) return docs;
+    return docs.filter((d) => isDocInFolder(d, folderPath));
+  }
+
+  function getChildSegments(docs, currentFolder) {
+    const prefix = currentFolder ? `${currentFolder}/` : '';
+    const subMap = new Map(); // fullSubPath -> { name, path, docs: [] }
+    const directDocs = [];
+    docs.forEach((d) => {
+      const fp = getDocFolderPath(d);
+      if (currentFolder && fp !== currentFolder && !fp.startsWith(prefix)) return;
+      if (fp === currentFolder) {
+        directDocs.push(d);
+        return;
+      }
+      const rest = prefix ? fp.slice(prefix.length) : fp;
+      if (!rest) {
+        directDocs.push(d);
+        return;
+      }
+      const seg = rest.split('/')[0];
+      const subPath = prefix ? `${prefix}${seg}` : seg;
+      if (!subMap.has(subPath)) {
+        subMap.set(subPath, { name: seg, path: subPath, docs: [] });
+      }
+      subMap.get(subPath).docs.push(d);
+    });
+    const folders = Array.from(subMap.values()).sort((a, b) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
+    );
+    directDocs.sort((a, b) =>
+      String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base', numeric: true })
+    );
+    return { folders, directDocs };
+  }
+
+  function renderBreadcrumbHtml(currentFolder, attrName) {
+    const parts = currentFolder ? currentFolder.split('/').filter(Boolean) : [];
+    const rootLabel = (state.config && state.config.drive_folder_name) || 'All Folders';
+    let html = `<button type="button" class="crumb-btn ${!currentFolder ? 'active' : ''}" ${attrName}="">🏠 ${escHtml(rootLabel)}</button>`;
+    let acc = '';
+    parts.forEach((p, idx) => {
+      acc = acc ? `${acc}/${p}` : p;
+      const isLast = idx === parts.length - 1;
+      html += `<span class="crumb-sep">›</span><button type="button" class="crumb-btn ${isLast ? 'active' : ''}" ${attrName}="${escHtml(acc)}">${escHtml(p)}</button>`;
+    });
+    return html;
+  }
+
+  function updatePickerToggleSummary(container, indexed, selected, emptyLabel) {
+    const toggle = container.querySelector('.multi-picker-toggle');
+    if (!toggle) return;
+    const selectedDocs = indexed.filter((d) => selected.has(d.id));
+    let summaryText = emptyLabel || t('allSources');
+    if (selectedDocs.length === 1) {
+      const fp = getDocFolderPath(selectedDocs[0]);
+      summaryText = fp ? `${fp} / ${selectedDocs[0].name}` : selectedDocs[0].name;
+    } else if (selectedDocs.length > 1) {
+      const uniqueFolders = Array.from(new Set(selectedDocs.map((d) => getDocFolderPath(d)).filter(Boolean)));
+      summaryText = uniqueFolders.length === 1
+        ? `${uniqueFolders[0]} (${selectedDocs.length} files)`
+        : `${selectedDocs[0].name} + ${selectedDocs.length - 1} more`;
+    }
+    const labelEl = toggle.querySelector('.multi-picker-label');
+    if (labelEl) labelEl.textContent = summaryText;
+    const badgeWrap = toggle.querySelector('.multi-picker-right');
+    if (badgeWrap) {
+      badgeWrap.innerHTML = selectedDocs.length
+        ? `<span class="multi-picker-badge">${selectedDocs.length} selected</span>`
+        : '<span class="hint-text">▾</span>';
+    }
+  }
+
+  function getFilteredDocsForPicker(indexed, ui) {
+    const rawFilter = ui.filter.trim();
+    if (rawFilter) {
+      // Excel-like search across ALL folders (or currentFolder if scoped? Search entire corpus so user immediately finds DBMS)
+      return indexed.filter((d) => matchesExcelFilter(d, rawFilter));
+    }
+    return getDocsUnderPath(indexed, ui.currentFolder);
+  }
+
+  function renderMultiPickerBody(container, pickerKey, emptyLabel) {
+    const indexed = state.sources.filter((d) => d.status === 'indexed');
+    const selected = state.pickers[pickerKey];
+    const ui = getPickerUI(pickerKey);
+    const bodyEl = container.querySelector('.multi-picker-body');
+    const crumbEl = container.querySelector('.multi-picker-crumb');
+    const actionsEl = container.querySelector('.multi-picker-actions');
+    const clearBtn = container.querySelector('.picker-filter-clear');
+    if (!bodyEl) return;
+
+    if (clearBtn) clearBtn.classList.toggle('hidden', !ui.filter);
+    updatePickerToggleSummary(container, indexed, selected, emptyLabel);
+
+    const hasFilter = Boolean(ui.filter.trim());
+    const visibleDocs = getFilteredDocsForPicker(indexed, ui);
+
+    if (crumbEl) {
+      if (!hasFilter && ui.currentFolder) {
+        crumbEl.classList.remove('hidden');
+        crumbEl.innerHTML = renderBreadcrumbHtml(ui.currentFolder, 'data-mp-crumb');
+        crumbEl.querySelectorAll('[data-mp-crumb]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            ui.currentFolder = btn.dataset.mpCrumb || '';
+            renderMultiPickerBody(container, pickerKey, emptyLabel);
+          });
+        });
+      } else {
+        crumbEl.classList.add('hidden');
+        crumbEl.innerHTML = '';
+      }
+    }
+
+    if (actionsEl) {
+      const selCount = visibleDocs.filter((d) => selected.has(d.id)).length;
+      const selectLabel = hasFilter ? `Select Matching (${visibleDocs.length})` : (ui.currentFolder ? `Select Folder (${visibleDocs.length})` : 'Select All');
+      actionsEl.innerHTML = `
+        <div class="mp-action-left">
+          <button type="button" data-mp-all="1">${escHtml(selectLabel)}</button>
+          <button type="button" data-mp-clear="1">${hasFilter ? 'Clear Matching' : 'Clear'}</button>
+        </div>
+        <span class="hint-text">${selCount}/${visibleDocs.length} shown</span>
+      `;
+      actionsEl.querySelector('[data-mp-all]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        visibleDocs.forEach((d) => selected.add(d.id));
+        renderMultiPickerBody(container, pickerKey, emptyLabel);
+      });
+      actionsEl.querySelector('[data-mp-clear]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (hasFilter) visibleDocs.forEach((d) => selected.delete(d.id));
+        else selected.clear();
+        renderMultiPickerBody(container, pickerKey, emptyLabel);
+      });
+    }
+
+    if (!indexed.length) {
+      bodyEl.innerHTML = `<span class="hint-text" style="padding:10px 6px;display:block;">No indexed documents yet.</span>`;
+      return;
+    }
+
+    if (!visibleDocs.length) {
+      bodyEl.innerHTML = `<span class="hint-text" style="padding:10px 6px;display:block;">No files or folders match "${escHtml(ui.filter.trim())}".</span>`;
+      return;
+    }
+
+    const renderFileRow = (d, nested = false, showPath = false) => {
+      const checked = selected.has(d.id) ? 'checked' : '';
+      const fp = getDocFolderPath(d);
+      const subParts = [];
+      if (showPath && fp) subParts.push(`📁 ${fp}`);
+      if (d.unit_label && d.unit_label !== 'General') subParts.push(d.unit_label);
+      subParts.push(`${d.chunk_count || 0} passages`);
+      return `
+        <label class="multi-picker-option ${nested ? 'nested' : ''}">
+          <input type="checkbox" data-mp-doc="${escHtml(d.id)}" value="${escHtml(d.id)}" ${checked} />
+          <span>${escHtml(d.name)}<small>${escHtml(subParts.join(' · '))}</small></span>
+        </label>
+      `;
+    };
+
+    const renderFolderGroup = (folderName, folderPath, docsInFolder, forceExpand = false) => {
+      const total = docsInFolder.length;
+      const picked = docsInFolder.filter((d) => selected.has(d.id)).length;
+      const allChecked = total > 0 && picked === total;
+      const isCollapsed = !forceExpand && ui.collapsed.has(folderPath);
+      const labelTitle = hasFilter && folderPath ? folderPath : folderName;
+      return `
+        <div class="mp-folder-group">
+          <div class="mp-folder-row">
+            <button type="button" class="mp-chevron" data-mp-toggle-folder="${escHtml(folderPath)}" title="Expand/Collapse">${isCollapsed ? '▸' : '▾'}</button>
+            <input type="checkbox" class="mp-folder-cb" data-mp-folder-cb="${escHtml(folderPath)}" ${allChecked ? 'checked' : ''} aria-label="Select folder ${escHtml(labelTitle)}" />
+            <button type="button" class="mp-folder-name" data-mp-toggle-folder="${escHtml(folderPath)}">
+              <span class="mp-folder-icon">📁</span>
+              <span class="mp-folder-text">${escHtml(labelTitle)}</span>
+              <span class="mp-folder-count ${picked > 0 ? 'has-sel' : ''}">${picked > 0 ? `${picked}/${total}` : total}</span>
+            </button>
+            ${!hasFilter ? `<button type="button" class="mp-folder-open" data-mp-open-folder="${escHtml(folderPath)}" title="Open folder">›</button>` : ''}
+          </div>
+          ${!isCollapsed ? `<div class="mp-folder-children">${sortDocsByFolderAndName(docsInFolder).map((d) => renderFileRow(d, true, false)).join('')}</div>` : ''}
+        </div>
+      `;
+    };
+
+    let html = '';
+    if (hasFilter) {
+      // Group matching documents by their folder path, auto-expanded
+      const groupMap = getFolderDisplayMap(visibleDocs);
+      const sortedFolders = Array.from(groupMap.keys()).sort((a, b) =>
+        a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })
+      );
+      sortedFolders.forEach((fp) => {
+        const docsInGroup = groupMap.get(fp);
+        if (!fp) {
+          html += docsInGroup.map((d) => renderFileRow(d, false, false)).join('');
+        } else {
+          html += renderFolderGroup(fp, fp, docsInGroup, true);
+        }
+      });
+    } else {
+      const { folders, directDocs } = getChildSegments(indexed, ui.currentFolder);
+      folders.forEach((f) => {
+        html += renderFolderGroup(f.name, f.path, f.docs, false);
+      });
+      if (directDocs.length) {
+        html += directDocs.map((d) => renderFileRow(d, false, false)).join('');
+      }
+    }
+
+    bodyEl.innerHTML = html;
+
+    // Set indeterminate states on folder checkboxes accurately
+    bodyEl.querySelectorAll('[data-mp-folder-cb]').forEach((cb) => {
+      const fp = cb.dataset.mpFolderCb;
+      const folderDocs = hasFilter
+        ? visibleDocs.filter((d) => getDocFolderPath(d) === fp || isDocInFolder(d, fp))
+        : getDocsUnderPath(indexed, fp);
+      const picked = folderDocs.filter((d) => selected.has(d.id)).length;
+      cb.checked = folderDocs.length > 0 && picked === folderDocs.length;
+      cb.indeterminate = picked > 0 && picked < folderDocs.length;
+      cb.addEventListener('change', (e) => {
+        e.stopPropagation();
+        if (cb.checked) folderDocs.forEach((d) => selected.add(d.id));
+        else folderDocs.forEach((d) => selected.delete(d.id));
+        renderMultiPickerBody(container, pickerKey, emptyLabel);
+      });
+    });
+
+    bodyEl.querySelectorAll('[data-mp-doc]').forEach((cb) => {
+      cb.addEventListener('change', (e) => {
+        e.stopPropagation();
+        if (cb.checked) selected.add(cb.value);
+        else selected.delete(cb.value);
+        renderMultiPickerBody(container, pickerKey, emptyLabel);
+      });
+    });
+
+    bodyEl.querySelectorAll('[data-mp-toggle-folder]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const fp = btn.dataset.mpToggleFolder;
+        if (ui.collapsed.has(fp)) ui.collapsed.delete(fp);
+        else ui.collapsed.add(fp);
+        renderMultiPickerBody(container, pickerKey, emptyLabel);
+      });
+    });
+
+    bodyEl.querySelectorAll('[data-mp-open-folder]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        ui.currentFolder = btn.dataset.mpOpenFolder || '';
+        renderMultiPickerBody(container, pickerKey, emptyLabel);
+      });
+    });
+  }
+
+  function closeAllMultiPickers() {
+    $$('.multi-picker.open').forEach((el) => {
+      el.classList.remove('open');
+      el.querySelector('.multi-picker-toggle')?.setAttribute('aria-expanded', 'false');
+    });
+    document.body.classList.remove('picker-sheet-open');
+  }
+
   function renderMultiPicker(containerSel, pickerKey, emptyLabel) {
     const container = $(containerSel);
     if (!container) return;
     const indexed = state.sources.filter((d) => d.status === 'indexed');
     const validIds = new Set(indexed.map((d) => d.id));
     const selected = state.pickers[pickerKey];
+    const ui = getPickerUI(pickerKey);
     for (const id of Array.from(selected)) {
       if (!validIds.has(id)) selected.delete(id);
     }
 
     const wasOpen = container.classList.contains('open');
-    const selectedDocs = indexed.filter((d) => selected.has(d.id));
-    const summaryText = selectedDocs.length === 0
-      ? (emptyLabel || t('allSources'))
-      : selectedDocs.length === 1
-        ? selectedDocs[0].name
-        : `${selectedDocs[0].name} + ${selectedDocs.length - 1} more`;
-
     container.innerHTML = `
       <button type="button" class="multi-picker-toggle" aria-expanded="${wasOpen ? 'true' : 'false'}">
-        <span class="multi-picker-label">${escHtml(summaryText)}</span>
-        ${selectedDocs.length ? `<span class="multi-picker-badge">${selectedDocs.length} selected</span>` : '<span class="hint-text">▾</span>'}
+        <span class="multi-picker-label"></span>
+        <span class="multi-picker-right"></span>
       </button>
-      <div class="multi-picker-panel">
-        ${indexed.length ? `
-          <div class="multi-picker-actions">
-            <button type="button" data-mp-all="1">Select All</button>
-            <button type="button" data-mp-clear="1">Clear</button>
+      <div class="multi-picker-backdrop" data-mp-close="1"></div>
+      <div class="multi-picker-panel" role="dialog" aria-label="Select source files or folders">
+        <div class="multi-picker-head">
+          <div class="picker-search-wrap">
+            <input type="search" class="picker-filter-input" value="${escHtml(ui.filter)}" placeholder="Filter folders/files (e.g. DBMS)" autocomplete="off" />
+            <button type="button" class="picker-filter-clear ${ui.filter ? '' : 'hidden'}" aria-label="Clear filter">×</button>
           </div>
-          ${indexed.map((d) => {
-            const checked = selected.has(d.id) ? 'checked' : '';
-            const sub = d.unit_label && d.unit_label !== 'General' ? `${d.unit_label} · ${d.chunk_count || 0} passages` : `${d.chunk_count || 0} passages`;
-            return `
-              <label class="multi-picker-option">
-                <input type="checkbox" value="${escHtml(d.id)}" ${checked} />
-                <span>${escHtml(d.name)}<small>${escHtml(sub)}</small></span>
-              </label>
-            `;
-          }).join('')}
-        ` : `<span class="hint-text" style="padding:6px;">No indexed documents yet.</span>`}
+          <button type="button" class="ghost-btn sm picker-done-btn" data-mp-close="1">Done</button>
+        </div>
+        <div class="multi-picker-crumb folder-breadcrumb hidden"></div>
+        <div class="multi-picker-actions"></div>
+        <div class="multi-picker-body"></div>
       </div>
     `;
     if (wasOpen) container.classList.add('open');
@@ -664,31 +984,37 @@
     toggle.addEventListener('click', (e) => {
       e.stopPropagation();
       const willOpen = !container.classList.contains('open');
-      $$('.multi-picker.open').forEach((el) => {
-        if (el !== container) el.classList.remove('open');
-      });
-      container.classList.toggle('open', willOpen);
-      toggle.setAttribute('aria-expanded', String(willOpen));
+      closeAllMultiPickers();
+      if (willOpen) {
+        container.classList.add('open');
+        toggle.setAttribute('aria-expanded', 'true');
+        if (window.innerWidth <= 768) document.body.classList.add('picker-sheet-open');
+      }
     });
 
-    container.querySelectorAll('.multi-picker-option input').forEach((cb) => {
-      cb.addEventListener('change', () => {
-        if (cb.checked) selected.add(cb.value);
-        else selected.delete(cb.value);
-        renderMultiPicker(containerSel, pickerKey, emptyLabel);
+    const filterInput = container.querySelector('.picker-filter-input');
+    filterInput.addEventListener('click', (e) => e.stopPropagation());
+    filterInput.addEventListener('input', () => {
+      ui.filter = filterInput.value;
+      renderMultiPickerBody(container, pickerKey, emptyLabel);
+    });
+
+    container.querySelector('.picker-filter-clear')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      ui.filter = '';
+      filterInput.value = '';
+      filterInput.focus();
+      renderMultiPickerBody(container, pickerKey, emptyLabel);
+    });
+
+    container.querySelectorAll('[data-mp-close]').forEach((el) => {
+      el.addEventListener('click', (e) => {
+        e.stopPropagation();
+        closeAllMultiPickers();
       });
     });
 
-    container.querySelector('[data-mp-all]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      indexed.forEach((d) => selected.add(d.id));
-      renderMultiPicker(containerSel, pickerKey, emptyLabel);
-    });
-    container.querySelector('[data-mp-clear]')?.addEventListener('click', (e) => {
-      e.stopPropagation();
-      selected.clear();
-      renderMultiPicker(containerSel, pickerKey, emptyLabel);
-    });
+    renderMultiPickerBody(container, pickerKey, emptyLabel);
   }
 
   function populateSourceDropdowns() {
@@ -696,12 +1022,35 @@
     const chatSel = $('#chat-source-filter');
     if (chatSel) {
       const prev = chatSel.value;
-      chatSel.innerHTML = `<option value="">${escHtml(t('allSources'))}</option>` +
-        indexed.map((d) => {
-          const label = d.unit_label && d.unit_label !== 'General' ? `${d.unit_label} — ${d.name}` : d.name;
-          return `<option value="${escHtml(d.id)}">${escHtml(label)}</option>`;
-        }).join('');
-      if (indexed.some((d) => d.id === prev)) chatSel.value = prev;
+      const folderMap = getFolderDisplayMap(indexed);
+      const sortedFolders = Array.from(folderMap.keys()).sort((a, b) =>
+        a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })
+      );
+      let optionsHtml = `<option value="">${escHtml(t('allSources'))}</option>`;
+      sortedFolders.forEach((fp) => {
+        const docsInFolder = sortDocsByFolderAndName(folderMap.get(fp));
+        if (fp) {
+          optionsHtml += `<optgroup label="📁 ${escHtml(fp)}">`;
+          const allUnder = getDocsUnderPath(indexed, fp);
+          if (allUnder.length > 1) {
+            optionsHtml += `<option value="folder:${escHtml(fp)}">All in ${escHtml(fp)} (${allUnder.length} files)</option>`;
+          }
+          docsInFolder.forEach((d) => {
+            const label = d.unit_label && d.unit_label !== 'General' ? `${d.unit_label} — ${d.name}` : d.name;
+            optionsHtml += `<option value="${escHtml(d.id)}">${escHtml(label)}</option>`;
+          });
+          optionsHtml += `</optgroup>`;
+        } else {
+          docsInFolder.forEach((d) => {
+            const label = d.unit_label && d.unit_label !== 'General' ? `${d.unit_label} — ${d.name}` : d.name;
+            optionsHtml += `<option value="${escHtml(d.id)}">${escHtml(label)}</option>`;
+          });
+        }
+      });
+      chatSel.innerHTML = optionsHtml;
+      if (prev && (prev.startsWith('folder:') || indexed.some((d) => d.id === prev))) {
+        chatSel.value = prev;
+      }
     }
 
     renderMultiPicker('#quiz-sources-picker', 'quizSources', t('allSources'));
@@ -713,12 +1062,140 @@
 
   function renderSourcesTable() {
     const wrap = $('#sources-table-wrap');
-    const indexedCount = state.sources.filter((d) => d.status === 'indexed').length;
-    $('#indexed-summary-text').textContent = `${indexedCount} indexed / ${state.sources.length} total files`;
+    const crumbEl = $('#sources-breadcrumb');
+    const clearBtn = $('#sources-filter-clear');
+    const ui = state.sourcesUI;
+    if (!wrap) return;
+
+    const indexedTotal = state.sources.filter((d) => d.status === 'indexed').length;
+    const rawFilter = ui.filter.trim();
+    if (clearBtn) clearBtn.classList.toggle('hidden', !rawFilter);
+
+    $('#sources-view-tree')?.classList.toggle('active', ui.viewMode === 'tree');
+    $('#sources-view-flat')?.classList.toggle('active', ui.viewMode === 'flat');
+
+    const statusFiltered = ui.status
+      ? state.sources.filter((d) => d.status === ui.status)
+      : state.sources;
+    const filtered = rawFilter
+      ? statusFiltered.filter((d) => matchesExcelFilter(d, rawFilter))
+      : (ui.viewMode === 'tree' && ui.currentFolder ? getDocsUnderPath(statusFiltered, ui.currentFolder) : statusFiltered);
+
+    const folderCount = new Set(state.sources.map((d) => getDocFolderPath(d)).filter(Boolean)).size;
+    const summaryPrefix = rawFilter || ui.status
+      ? `Showing ${filtered.length} of ${state.sources.length} files · `
+      : '';
+    $('#indexed-summary-text').textContent =
+      `${summaryPrefix}${indexedTotal} indexed / ${state.sources.length} total files` +
+      (folderCount ? ` across ${folderCount} folder(s)` : '');
+
+    if (crumbEl) {
+      if (ui.viewMode === 'tree' && !rawFilter && ui.currentFolder) {
+        crumbEl.classList.remove('hidden');
+        crumbEl.innerHTML = renderBreadcrumbHtml(ui.currentFolder, 'data-src-crumb');
+        crumbEl.querySelectorAll('[data-src-crumb]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            ui.currentFolder = btn.dataset.srcCrumb || '';
+            renderSourcesTable();
+          });
+        });
+      } else {
+        crumbEl.classList.add('hidden');
+        crumbEl.innerHTML = '';
+      }
+    }
 
     if (!state.sources.length) {
       wrap.innerHTML = `<p class="hint-text" style="padding:12px 0;">${escHtml(t('noDocsYet'))}</p>`;
       return;
+    }
+
+    if (!filtered.length) {
+      wrap.innerHTML = `<p class="hint-text" style="padding:14px 0;">No files or folders match your current filter.</p>`;
+      return;
+    }
+
+    const renderFileRowHtml = (d, showFolderTag = false, nested = false) => {
+      const fp = getDocFolderPath(d);
+      return `
+        <tr class="${nested ? 'nested-file-row' : ''}">
+          <td data-label="File">
+            <div class="src-file-cell">
+              ${d.source_url
+                ? `<a href="${escHtml(d.source_url)}" target="_blank" rel="noopener" class="src-file-link">${escHtml(d.name)}</a>`
+                : `<strong>${escHtml(d.name)}</strong>`}
+              ${showFolderTag && fp ? `<div class="src-folder-tag">📁 ${escHtml(fp)}</div>` : ''}
+              ${d.error_message ? `<div class="hint-text">${escHtml(d.error_message)}</div>` : ''}
+            </div>
+          </td>
+          <td data-label="Unit">${escHtml(d.unit_label || '—')}</td>
+          <td data-label="Source">${escHtml(d.source_type === 'drive' ? 'Drive' : 'Upload')} · ${formatBytes(d.size_bytes)}</td>
+          <td data-label="Passages">${d.chunk_count || 0}</td>
+          <td data-label="Status"><span class="status-badge ${escHtml(d.status)}">${escHtml(d.status)}</span></td>
+          <td class="src-actions-cell">
+            ${d.status === 'indexed' ? `<button class="ghost-btn sm" data-preview-doc="${escHtml(d.id)}" type="button">View</button>` : ''}
+            <button class="danger-btn sm" data-delete-doc="${escHtml(d.id)}" type="button" aria-label="Delete">✕</button>
+          </td>
+        </tr>
+      `;
+    };
+
+    let tbodyHtml = '';
+    if (ui.viewMode === 'flat') {
+      tbodyHtml = sortDocsByFolderAndName(filtered).map((d) => renderFileRowHtml(d, true, false)).join('');
+    } else if (rawFilter) {
+      const groupMap = getFolderDisplayMap(filtered);
+      Array.from(groupMap.keys()).sort((a, b) =>
+        a.localeCompare(b, undefined, { sensitivity: 'base', numeric: true })
+      ).forEach((fp) => {
+        const docsInGroup = sortDocsByFolderAndName(groupMap.get(fp));
+        if (fp) {
+          const idxCnt = docsInGroup.filter((d) => d.status === 'indexed').length;
+          tbodyHtml += `
+            <tr class="folder-group-row">
+              <td colspan="6">
+                <div class="src-folder-bar">
+                  <span class="src-folder-title">📁 ${escHtml(fp)}</span>
+                  <span class="hint-text">${idxCnt} indexed / ${docsInGroup.length} file(s)</span>
+                </div>
+              </td>
+            </tr>
+          `;
+        }
+        tbodyHtml += docsInGroup.map((d) => renderFileRowHtml(d, false, Boolean(fp))).join('');
+      });
+    } else {
+      const { folders, directDocs } = getChildSegments(statusFiltered, ui.currentFolder);
+      folders.forEach((f) => {
+        const isCollapsed = ui.collapsed.has(f.path);
+        const idxCnt = f.docs.filter((d) => d.status === 'indexed').length;
+        const subFolderCount = new Set(f.docs.map((d) => getDocFolderPath(d)).filter((p) => p !== f.path)).size;
+        tbodyHtml += `
+          <tr class="folder-group-row">
+            <td colspan="6">
+              <div class="src-folder-bar">
+                <button type="button" class="src-folder-toggle" data-src-toggle="${escHtml(f.path)}">
+                  <span>${isCollapsed ? '▸' : '▾'}</span>
+                  <strong>📁 ${escHtml(f.name)}</strong>
+                </button>
+                <div class="src-folder-meta">
+                  <span class="hint-text">${idxCnt}/${f.docs.length} indexed${subFolderCount ? ` · ${subFolderCount} subfolder(s)` : ''}</span>
+                  <button type="button" class="ghost-btn sm" data-src-open="${escHtml(f.path)}">Open ›</button>
+                </div>
+              </div>
+            </td>
+          </tr>
+        `;
+        if (!isCollapsed) {
+          tbodyHtml += sortDocsByFolderAndName(f.docs).map((d) => {
+            const fp = getDocFolderPath(d);
+            return renderFileRowHtml(d, fp !== f.path, true);
+          }).join('');
+        }
+      });
+      if (directDocs.length) {
+        tbodyHtml += directDocs.map((d) => renderFileRowHtml(d, false, false)).join('');
+      }
     }
 
     wrap.innerHTML = `
@@ -733,29 +1210,24 @@
             <th></th>
           </tr>
         </thead>
-        <tbody>
-          ${state.sources.map((d) => `
-            <tr>
-              <td>
-                ${d.source_url
-                  ? `<a href="${escHtml(d.source_url)}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-weight:500;">${escHtml(d.name)}</a>`
-                  : `<strong>${escHtml(d.name)}</strong>`}
-                ${d.error_message ? `<div class="hint-text">${escHtml(d.error_message)}</div>` : ''}
-              </td>
-              <td>${escHtml(d.unit_label || '—')}</td>
-              <td>${escHtml(d.source_type === 'drive' ? 'Drive' : 'Upload')} · ${formatBytes(d.size_bytes)}</td>
-              <td>${d.chunk_count || 0}</td>
-              <td><span class="status-badge ${escHtml(d.status)}">${escHtml(d.status)}</span></td>
-              <td style="text-align:right;white-space:nowrap;">
-                ${d.status === 'indexed' ? `<button class="ghost-btn sm" data-preview-doc="${escHtml(d.id)}" type="button">View</button>` : ''}
-                <button class="danger-btn sm" data-delete-doc="${escHtml(d.id)}" type="button">✕</button>
-              </td>
-            </tr>
-          `).join('')}
-        </tbody>
+        <tbody>${tbodyHtml}</tbody>
       </table>
     `;
 
+    wrap.querySelectorAll('[data-src-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fp = btn.dataset.srcToggle;
+        if (ui.collapsed.has(fp)) ui.collapsed.delete(fp);
+        else ui.collapsed.add(fp);
+        renderSourcesTable();
+      });
+    });
+    wrap.querySelectorAll('[data-src-open]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ui.currentFolder = btn.dataset.srcOpen || '';
+        renderSourcesTable();
+      });
+    });
     wrap.querySelectorAll('[data-preview-doc]').forEach((btn) => {
       btn.addEventListener('click', () => openSourcePreview(btn.dataset.previewDoc));
     });
@@ -906,14 +1378,23 @@
     container.scrollTop = container.scrollHeight;
 
     try {
-      const sourceId = $('#chat-source-filter').value;
+      const sourceVal = $('#chat-source-filter').value;
+      let sourceDocIds = [];
+      if (sourceVal.startsWith('folder:')) {
+        const folderPath = sourceVal.slice('folder:'.length);
+        sourceDocIds = state.sources
+          .filter((d) => d.status === 'indexed' && isDocInFolder(d, folderPath))
+          .map((d) => d.id);
+      } else if (sourceVal) {
+        sourceDocIds = [sourceVal];
+      }
       const data = await apiFetch('/api/chat', {
         method: 'POST',
         body: JSON.stringify({
           message: msg,
           mode: state.mode,
           language: state.lang,
-          source_doc_ids: sourceId ? [sourceId] : [],
+          source_doc_ids: sourceDocIds,
           history: historySnapshot,
         }),
       });
@@ -1051,6 +1532,24 @@
     else stopQuizTimer();
   }
 
+  function isStructuredMatch(q) {
+    return (
+      q &&
+      q.type === 'match' &&
+      Array.isArray(q.column_a) &&
+      q.column_a.length > 0 &&
+      Array.isArray(q.column_b) &&
+      q.column_b.length > 0
+    );
+  }
+
+  function isQuestionAnswered(q, val) {
+    if (isStructuredMatch(q)) {
+      return val && typeof val === 'object' && Object.values(val).some((v) => String(v || '').trim());
+    }
+    return Boolean(String(val || '').trim());
+  }
+
   function computeQuizScore() {
     const questions = state.currentQuiz.quiz.questions || [];
     let autoCorrect = 0;
@@ -1062,11 +1561,29 @@
       if (isObj) {
         autoTotal++;
         marksAutoTotal += q.marks || 1;
-        const picked = (state.quizAnswers[q.id] || '').trim().toLowerCase();
-        const ans = (q.answer || '').trim().toLowerCase();
+        const picked = String(state.quizAnswers[q.id] || '').trim().toLowerCase();
+        const ans = String(q.answer || '').trim().toLowerCase();
         if (picked && (picked === ans || ans.startsWith(picked) || picked.startsWith(ans))) {
           autoCorrect++;
           marksEarned += q.marks || 1;
+        }
+      } else if (isStructuredMatch(q) && q.matches && Object.keys(q.matches).length > 0) {
+        const expected = q.matches;
+        const userMap = (state.quizAnswers[q.id] && typeof state.quizAnswers[q.id] === 'object') ? state.quizAnswers[q.id] : {};
+        const pairCount = q.column_a.length;
+        let matchedOk = 0;
+        for (let i = 1; i <= pairCount; i++) {
+          const exp = String(expected[String(i)] || '').trim().toUpperCase();
+          const got = String(userMap[String(i)] || '').trim().toUpperCase();
+          if (exp && got && exp === got) matchedOk++;
+        }
+        autoTotal++;
+        marksAutoTotal += q.marks || pairCount;
+        if (matchedOk === pairCount && pairCount > 0) {
+          autoCorrect++;
+          marksEarned += q.marks || pairCount;
+        } else if (pairCount > 0) {
+          marksEarned += ((q.marks || pairCount) * matchedOk) / pairCount;
         }
       }
     });
@@ -1078,19 +1595,26 @@
     if (!state.currentQuiz) return;
     const quiz = state.currentQuiz.quiz;
     const questions = quiz.questions || [];
-    const answeredCount = Object.values(state.quizAnswers).filter((v) => String(v).trim()).length;
+    const answeredCount = questions.filter((q) => isQuestionAnswered(q, state.quizAnswers[q.id])).length;
     const pct = questions.length ? Math.round((answeredCount / questions.length) * 100) : 0;
 
     let scoreHtml = '';
     if (state.quizSubmitted) {
       const sc = computeQuizScore();
-      const ratio = sc.autoTotal ? `${sc.autoCorrect} / ${sc.autoTotal} (${Math.round((sc.autoCorrect / sc.autoTotal) * 100)}%)` : 'Review model answers below';
+      const marksEarnedFmt = Number(sc.marksEarned.toFixed(1));
+      const marksPct = sc.marksAutoTotal > 0 ? Math.round((sc.marksEarned / sc.marksAutoTotal) * 100) : 0;
+      const ratio = sc.marksAutoTotal > 0
+        ? `${marksEarnedFmt} / ${sc.marksAutoTotal} marks (${marksPct}%)`
+        : 'Review model answers below';
+      const subBits = [];
+      if (sc.autoTotal > 0) subBits.push(`${sc.autoCorrect} / ${sc.autoTotal} question${sc.autoTotal === 1 ? '' : 's'} fully correct`);
+      if (sc.autoTotal < questions.length) subBits.push('Subjective questions can be self-graded below.');
       scoreHtml = `
         <div class="score-banner">
           <div>
             <div class="hint-text" style="font-weight:600;text-transform:uppercase;">${escHtml(t('scoreLabel'))}</div>
             <div class="score-big">${escHtml(ratio)}</div>
-            ${sc.autoTotal < questions.length ? `<div class="hint-text">Subjective questions can be self-graded using the model answers below.</div>` : ''}
+            ${subBits.length ? `<div class="hint-text">${escHtml(subBits.join(' · '))}</div>` : ''}
           </div>
           <div class="btn-row no-print">
             <button id="quiz-retake-btn" class="ghost-btn sm" type="button">${escHtml(t('retakeQuiz'))}</button>
@@ -1124,13 +1648,15 @@
 
       ${questions.map((q) => {
         const isObj = (q.type === 'mcq' || q.type === 'true_false') && q.options && q.options.length > 0;
-        const userAns = state.quizAnswers[q.id] || '';
-        const isCorrect = state.quizSubmitted && isObj && userAns.trim().toLowerCase() === (q.answer || '').trim().toLowerCase();
+        const isMatch = isStructuredMatch(q);
+        const userAns = state.quizAnswers[q.id];
+        const userAnsStr = typeof userAns === 'string' ? userAns : '';
+        const isCorrect = state.quizSubmitted && isObj && userAnsStr.trim().toLowerCase() === (q.answer || '').trim().toLowerCase();
 
         let inputHtml = '';
         if (isObj) {
           inputHtml = `<div class="options-list">${q.options.map((opt, idx) => {
-            const selected = userAns === opt;
+            const selected = userAnsStr === opt;
             let cls = 'option-btn';
             if (state.quizSubmitted) {
               const optIsAns = opt.trim().toLowerCase() === (q.answer || '').trim().toLowerCase();
@@ -1146,8 +1672,63 @@
               </button>
             `;
           }).join('')}</div>`;
+        } else if (isMatch) {
+          const userMap = (userAns && typeof userAns === 'object') ? userAns : {};
+          const expectedMap = q.matches || {};
+          const colA = q.column_a;
+          const colB = q.column_b;
+          inputHtml = `
+            <div class="match-columns">
+              <div class="match-col">
+                <div class="match-col-head">Column A</div>
+                ${colA.map((item, i) => `
+                  <div class="match-ref-item"><span class="match-key">${i + 1}</span><span>${renderTextWithMath(item)}</span></div>
+                `).join('')}
+              </div>
+              <div class="match-col">
+                <div class="match-col-head">Column B</div>
+                ${colB.map((item, i) => `
+                  <div class="match-ref-item"><span class="match-key alt">${String.fromCharCode(65 + i)}</span><span>${renderTextWithMath(item)}</span></div>
+                `).join('')}
+              </div>
+            </div>
+            <div class="match-interact no-print">
+              <div class="hint-text" style="font-weight:600;">Choose the matching Column B option for each item:</div>
+              ${colA.map((item, i) => {
+                const aKey = String(i + 1);
+                const picked = String(userMap[aKey] || '').toUpperCase();
+                const expected = String(expectedMap[aKey] || '').toUpperCase();
+                let rowCls = 'match-select-row';
+                let badge = '';
+                if (state.quizSubmitted && expected) {
+                  if (picked === expected) {
+                    rowCls += ' correct';
+                    badge = `<span class="match-status ok">✓ ${escHtml(expected)}</span>`;
+                  } else {
+                    rowCls += ' wrong';
+                    badge = `<span class="match-status err">✗ Answer: ${escHtml(expected)}</span>`;
+                  }
+                }
+                return `
+                  <div class="${rowCls}">
+                    <span class="match-prompt"><strong>${aKey}.</strong> ${renderTextWithMath(item)}</span>
+                    <div class="match-control">
+                      <select class="match-select" data-match-qid="${q.id}" data-match-key="${aKey}" ${state.quizSubmitted ? 'disabled' : ''}>
+                        <option value="">— Select —</option>
+                        ${colB.map((bItem, bi) => {
+                          const letter = String.fromCharCode(65 + bi);
+                          return `<option value="${letter}" ${picked === letter ? 'selected' : ''}>${letter}. ${escHtml(bItem)}</option>`;
+                        }).join('')}
+                      </select>
+                      ${badge}
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          `;
         } else {
-          inputHtml = `<textarea class="subjective-input" data-qid="${q.id}" rows="${q.type === 'long_answer' ? 4 : 2}" placeholder="Write your answer..." ${state.quizSubmitted ? 'readonly' : ''}>${escHtml(userAns)}</textarea>`;
+          inputHtml = `<textarea class="subjective-input" data-qid="${q.id}" rows="${q.type === 'long_answer' ? 4 : 2}" placeholder="Write your answer..." ${state.quizSubmitted ? 'readonly' : ''}>${escHtml(userAnsStr)}</textarea>`;
         }
 
         const revealHtml = state.quizSubmitted ? `
@@ -1163,7 +1744,7 @@
             <div class="q-meta-row">
               <span class="meta-pill accent">Q${q.id}</span>
               <span class="meta-pill">${escHtml(q.type.replace('_', ' '))}</span>
-              <span class="meta-pill">${q.marks || 1} mark(s)</span>
+              <span class="meta-pill no-cap">${q.marks || 1} ${(q.marks || 1) === 1 ? 'mark' : 'marks'}</span>
               ${q.difficulty ? `<span class="meta-pill">${escHtml(q.difficulty)}</span>` : ''}
               ${q.bloom_level ? `<span class="meta-pill">${escHtml(q.bloom_level)}</span>` : ''}
             </div>
@@ -1186,6 +1767,20 @@
       btn.addEventListener('click', () => {
         state.quizAnswers[btn.dataset.qid] = btn.dataset.opt;
         renderQuizPlayer();
+      });
+    });
+    wrap.querySelectorAll('.match-select').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const qid = sel.dataset.matchQid;
+        const key = sel.dataset.matchKey;
+        if (!state.quizAnswers[qid] || typeof state.quizAnswers[qid] !== 'object') {
+          state.quizAnswers[qid] = {};
+        }
+        if (sel.value) state.quizAnswers[qid][key] = sel.value;
+        else delete state.quizAnswers[qid][key];
+        const doneCount = questions.filter((q) => isQuestionAnswered(q, state.quizAnswers[q.id])).length;
+        const fill = wrap.querySelector('.quiz-progress-fill');
+        if (fill) fill.style.width = `${questions.length ? Math.round((doneCount / questions.length) * 100) : 0}%`;
       });
     });
     wrap.querySelectorAll('.subjective-input').forEach((ta) => {
@@ -1633,14 +2228,44 @@
     $('#diary-preview-btn')?.addEventListener('click', handleDiaryPreview);
     $('#studio-form').addEventListener('submit', handleStudioSubmit);
 
-    // Close open multi-source pickers when clicking outside
+    // Close open multi-source pickers when clicking outside or pressing Escape
     document.addEventListener('click', (e) => {
       if (!e.target.closest('.multi-picker')) {
-        $$('.multi-picker.open').forEach((el) => {
-          el.classList.remove('open');
-          el.querySelector('.multi-picker-toggle')?.setAttribute('aria-expanded', 'false');
-        });
+        closeAllMultiPickers();
       }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        closeAllMultiPickers();
+        $('#preview-modal')?.classList.add('hidden');
+      }
+    });
+
+    // Sources toolbar (Excel-like filter, status filter, Folders/Flat toggle)
+    $('#sources-filter-input')?.addEventListener('input', (e) => {
+      state.sourcesUI.filter = e.target.value;
+      renderSourcesTable();
+    });
+    $('#sources-filter-clear')?.addEventListener('click', () => {
+      state.sourcesUI.filter = '';
+      const inp = $('#sources-filter-input');
+      if (inp) {
+        inp.value = '';
+        inp.focus();
+      }
+      renderSourcesTable();
+    });
+    $('#sources-status-filter')?.addEventListener('change', (e) => {
+      state.sourcesUI.status = e.target.value;
+      renderSourcesTable();
+    });
+    $('#sources-view-tree')?.addEventListener('click', () => {
+      state.sourcesUI.viewMode = 'tree';
+      renderSourcesTable();
+    });
+    $('#sources-view-flat')?.addEventListener('click', () => {
+      state.sourcesUI.viewMode = 'flat';
+      renderSourcesTable();
     });
 
     // Library filters

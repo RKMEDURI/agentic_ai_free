@@ -464,6 +464,23 @@
               </div>
               <button id="refresh-sources-btn" class="ghost-btn sm" type="button" data-i18n="refreshBtn">Refresh</button>
             </div>
+            <div class="sources-toolbar">
+              <div class="sources-search-wrap">
+                <input id="sources-filter-input" type="search" placeholder="Filter files or folders (e.g., DBMS)..." autocomplete="off" />
+                <button id="sources-filter-clear" class="sources-clear-btn hidden" type="button" aria-label="Clear filter">×</button>
+              </div>
+              <select id="sources-status-filter" class="sources-status-select" aria-label="Filter by status">
+                <option value="">All statuses</option>
+                <option value="indexed">Indexed</option>
+                <option value="skipped">Skipped</option>
+                <option value="error">Error</option>
+              </select>
+              <div class="view-seg-toggle" role="group" aria-label="Source layout">
+                <button id="sources-view-tree" class="seg-btn active" type="button" data-sview="tree">Folders</button>
+                <button id="sources-view-flat" class="seg-btn" type="button" data-sview="flat">Flat</button>
+              </div>
+            </div>
+            <div id="sources-breadcrumb" class="folder-breadcrumb hidden"></div>
             <div id="sources-table-wrap" class="table-wrap"></div>
           </div>
 

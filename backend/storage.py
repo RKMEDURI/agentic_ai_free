@@ -51,6 +51,7 @@ def init_db() -> None:
                 status TEXT NOT NULL DEFAULT 'indexed',
                 error_message TEXT,
                 folder_id TEXT,
+                folder_path TEXT DEFAULT '',
                 updated_at TEXT NOT NULL
             );
 
@@ -88,6 +89,10 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at DESC);
             """
         )
+        # Safe idempotent migration for existing databases without folder_path
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(documents)").fetchall()}
+        if "folder_path" not in cols:
+            conn.execute("ALTER TABLE documents ADD COLUMN folder_path TEXT DEFAULT ''")
 
 
 @contextmanager
@@ -153,8 +158,8 @@ def replace_drive_documents(folder_id: str, docs: list[dict[str, Any]]) -> None:
                 INSERT INTO documents (
                     id, source_type, external_id, name, mime_type, source_url,
                     unit_label, size_bytes, char_count, chunk_count, status,
-                    error_message, folder_id, updated_at
-                ) VALUES (?, 'drive', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    error_message, folder_id, folder_path, updated_at
+                ) VALUES (?, 'drive', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     doc_id,
@@ -169,6 +174,7 @@ def replace_drive_documents(folder_id: str, docs: list[dict[str, Any]]) -> None:
                     doc.get("status", "indexed"),
                     doc.get("error_message"),
                     folder_id,
+                    (doc.get("folder_path") or "").strip().strip("/"),
                     now,
                 ),
             )
@@ -207,8 +213,8 @@ def upsert_uploaded_document(doc: dict[str, Any]) -> dict[str, Any]:
             INSERT INTO documents (
                 id, source_type, external_id, name, mime_type, source_url,
                 unit_label, size_bytes, char_count, chunk_count, status,
-                error_message, folder_id, updated_at
-            ) VALUES (?, 'upload', NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?)
+                error_message, folder_id, folder_path, updated_at
+            ) VALUES (?, 'upload', NULL, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
             """,
             (
                 doc_id,
@@ -220,6 +226,7 @@ def upsert_uploaded_document(doc: dict[str, Any]) -> dict[str, Any]:
                 len(chunks),
                 doc.get("status", "indexed"),
                 doc.get("error_message"),
+                (doc.get("folder_path") or "").strip().strip("/"),
                 now,
             ),
         )
@@ -253,9 +260,9 @@ def list_documents() -> list[dict[str, Any]]:
             """
             SELECT id, source_type, external_id, name, mime_type, source_url,
                    unit_label, size_bytes, char_count, chunk_count, status,
-                   error_message, folder_id, updated_at
+                   error_message, folder_id, COALESCE(folder_path, '') AS folder_path, updated_at
             FROM documents
-            ORDER BY source_type ASC, name COLLATE NOCASE ASC
+            ORDER BY source_type ASC, COALESCE(folder_path, '') COLLATE NOCASE ASC, name COLLATE NOCASE ASC
             """
         ).fetchall()
         return [dict(r) for r in rows]

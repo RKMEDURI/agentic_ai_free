@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
 import time
 from typing import Any
@@ -404,11 +405,25 @@ def build_quiz_prompts(
         "- For `true_false`, provide options `[\"True\", \"False\"]` (or localized equivalents) and match `answer` exactly.\n"
         "- For `fill_blank`, include `_____` in the question and put the missing term(s) in `answer`, `options: []`.\n"
         "- For `short_answer` and `long_answer`, put `options: []` and provide a clear model answer in `answer`.\n"
-        "- For `match`, format the question with Column A and Column B pairs and give the matched pairs in `answer`, `options: []`.\n"
+        "- For `match`, ALWAYS set `options: []` and include structured fields:\n"
+        '  `"column_a": ["Term 1", "Term 2", "Term 3", "Term 4"]`,\n'
+        '  `"column_b": ["Definition for Term 3", "Definition for Term 1", "Definition for Term 4", "Definition for Term 2"]`,\n'
+        '  `"matches": {"1": "B", "2": "D", "3": "A", "4": "C"}`,\n'
+        '  `"answer": "1-B, 2-D, 3-A, 4-C"`,\n'
+        '  and keep `"question"` as a concise instruction like `"Match the following items in Column A with Column B:"`.\n'
+        "  IMPORTANT: Provide 4 or 5 distinct pairs, SHUFFLE `column_b` so answers are NOT in sequential 1-A, 2-B, 3-C, 4-D order, "
+        "and map each 1-based Column A number to the exact Column B letter (A, B, C, D, E).\n"
         "- Distribute question types across the requested list.\n"
         "- Ensure every JSON string is properly escaped (no raw newlines inside strings).\n"
         "- Do NOT emit raw LaTeX ($...$, \\times, \\rightarrow); use clean Unicode math like (745)₈ = (7 × 8²) = 485₁₀, →, ×.\n"
         f"- LANGUAGE: {lang_rule} (Keep JSON keys strictly in English!)"
+    )
+
+    match_note = (
+        "\nIMPORTANT FOR MATCH QUESTIONS: Use exact keys `column_a`, `column_b`, `matches`, and `answer` (e.g., \"1-B, 2-D, 3-A, 4-C\"), "
+        "with shuffled `column_b` and `options: []`.\n"
+        if any("match" in t.lower() for t in (question_types or []))
+        else ""
     )
 
     user_prompt = (
@@ -418,6 +433,7 @@ def build_quiz_prompts(
         f"Difficulty: {difficulty}\n"
         f"Bloom's Taxonomy Focus: {bloom_level or 'Mixed'}\n"
         f"Default Marks per Question: {marks_per_question}\n"
+        + match_note
         + (f"Extra Instructions: {custom_instructions}\n" if custom_instructions else "")
         + "\nCOURSE SOURCE EXCERPTS:\n"
         + (context_block or "(No course files synced yet — create general academic questions on the requested topic.)")
@@ -426,6 +442,241 @@ def build_quiz_prompts(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_prompt},
     ]
+
+
+def _strip_item_prefix(text: str) -> str:
+    """Remove leading list numbering/lettering like '1. ', 'A) ', '(b) ', '- '."""
+    cleaned = str(text or "").strip()
+    cleaned = re.sub(r"^\s*(?:[-*•]\s*|\(?\d+\)?[.):\-]\s*|\(?[A-Za-z]\)?[.):\-]\s+)", "", cleaned)
+    return cleaned.strip()
+
+
+def _stringify_answer(raw: Any) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, dict):
+        return ", ".join(f"{str(k).strip()}-{str(v).strip()}" for k, v in raw.items() if str(k).strip())
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, dict):
+                left = item.get("left") or item.get("a") or item.get("term") or item.get("from") or ""
+                right = item.get("right") or item.get("b") or item.get("definition") or item.get("to") or ""
+                if left or right:
+                    parts.append(f"{left} → {right}".strip())
+                else:
+                    parts.append(_stringify_answer(item))
+            else:
+                s = str(item).strip()
+                if s:
+                    parts.append(s)
+        return ", ".join(p for p in parts if p)
+    return str(raw).strip()
+
+
+def _parse_match_answer_map(raw_matches: Any, raw_answer: Any, col_a: list[str], col_b: list[str]) -> dict[str, str]:
+    """Build a normalized {'1': 'B', '2': 'A', ...} map from LLM output."""
+    mapping: dict[str, str] = {}
+    b_index_by_text = {_strip_item_prefix(b).lower(): chr(65 + i) for i, b in enumerate(col_b)}
+
+    def _assign(k_raw: Any, v_raw: Any) -> None:
+        ks = str(k_raw or "").strip()
+        vs = str(v_raw or "").strip()
+        if not ks or not vs:
+            return
+        # Resolve Column A key to 1-based string index
+        m_num = re.match(r"^\(?(\d+)\)?[.)]?$", ks)
+        if m_num:
+            a_key = m_num.group(1)
+        else:
+            a_key = ""
+            ks_clean = _strip_item_prefix(ks).lower()
+            for idx, item in enumerate(col_a, start=1):
+                if item.lower() == ks_clean or ks_clean in item.lower():
+                    a_key = str(idx)
+                    break
+        if not a_key or not (1 <= int(a_key) <= len(col_a)):
+            return
+        # Resolve Column B value to uppercase letter
+        m_let = re.match(r"^\(?([A-Za-z])\)?[.)]?$", vs)
+        if m_let:
+            letter = m_let.group(1).upper()
+            if 0 <= ord(letter) - 65 < len(col_b):
+                mapping[a_key] = letter
+                return
+        vs_clean = _strip_item_prefix(vs).lower()
+        if vs_clean in b_index_by_text:
+            mapping[a_key] = b_index_by_text[vs_clean]
+
+    if isinstance(raw_matches, dict):
+        for k, v in raw_matches.items():
+            _assign(k, v)
+    elif isinstance(raw_matches, list):
+        for entry in raw_matches:
+            if isinstance(entry, dict):
+                _assign(
+                    entry.get("a") or entry.get("key") or entry.get("left") or entry.get("index"),
+                    entry.get("b") or entry.get("value") or entry.get("right") or entry.get("match"),
+                )
+            elif isinstance(entry, str):
+                m = re.match(r"^\s*([^:=\-→>]+?)\s*(?:[-–—:=→>]+)\s*(.+?)\s*$", entry)
+                if m:
+                    _assign(m.group(1), m.group(2))
+
+    if len(mapping) < len(col_a) and isinstance(raw_answer, dict):
+        for k, v in raw_answer.items():
+            _assign(k, v)
+    elif len(mapping) < len(col_a):
+        ans_text = _stringify_answer(raw_answer)
+        for token in re.split(r"[,;\n]+", ans_text):
+            m = re.search(r"(?:^|\b)(\d+)\s*[-–—:=→>]+\s*\(?([A-Za-z])\)?(?:\b|$)", token.strip())
+            if m:
+                _assign(m.group(1), m.group(2))
+            else:
+                m2 = re.match(r"^\s*([^:=\-→>]+?)\s*(?:[-–—:=→>]+)\s*(.+?)\s*$", token.strip())
+                if m2:
+                    _assign(m2.group(1), m2.group(2))
+
+    return mapping
+
+
+def _parse_inline_match_columns(question_text: str) -> tuple[str, list[str], list[str]]:
+    """Fallback extractor when an LLM writes Column A / Column B inside the question string."""
+    text = str(question_text or "").replace("\r\n", "\n")
+    col_a: list[str] = []
+    col_b: list[str] = []
+    stem = text
+
+    # Pattern 1: Markdown table with Column A | Column B
+    table_lines = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("|") and ln.strip().endswith("|")]
+    if len(table_lines) >= 3:
+        data_rows = []
+        for ln in table_lines:
+            cells = [c.strip() for c in ln.strip("|").split("|")]
+            if all(re.match(r"^:?-{2,}:?$", c) for c in cells if c):
+                continue
+            if len(cells) >= 2 and not re.search(r"column\s*a|list\s*a", cells[0], re.IGNORECASE):
+                data_rows.append((cells[0], cells[1]))
+        if len(data_rows) >= 2:
+            col_a = [_strip_item_prefix(r[0]) for r in data_rows if r[0]]
+            col_b = [_strip_item_prefix(r[1]) for r in data_rows if r[1]]
+            first_pipe = text.find("|")
+            stem = text[:first_pipe].strip() or "Match the following items in Column A with Column B:"
+            return stem, col_a, col_b
+
+    # Pattern 2: "Column A: ... Column B: ..." section headers (anchored at line start so prose like
+    # "Match Column A with Column B:" isn't mistaken for the section header)
+    sec_match = re.search(
+        r"([\s\S]*?)^\s*(?:[#*_\-\s]*)(?:column|list|group)\s*(?:a|1|i)\s*[:\-–—*#]*\s*\n"
+        r"([\s\S]*?)^\s*(?:[#*_\-\s]*)(?:column|list|group)\s*(?:b|2|ii)\s*[:\-–—*#]*\s*\n"
+        r"([\s\S]*)",
+        text,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    if sec_match:
+        stem = sec_match.group(1).strip() or "Match the following items in Column A with Column B:"
+        raw_a = sec_match.group(2).strip()
+        raw_b = sec_match.group(3).strip()
+        col_a = [_strip_item_prefix(ln) for ln in raw_a.splitlines() if _strip_item_prefix(ln)]
+        col_b = [_strip_item_prefix(ln) for ln in raw_b.splitlines() if _strip_item_prefix(ln)]
+        if len(col_a) >= 2 and len(col_b) >= 2:
+            return stem, col_a, col_b
+
+    return question_text.strip(), [], []
+
+
+def _normalize_match_question(q: dict[str, Any], seed_idx: int) -> dict[str, Any]:
+    """Normalize any LLM match-pair shape into clean column_a, column_b, matches, and answer."""
+    question_text = str(q.get("question") or "").strip()
+    raw_a = q.get("column_a") or q.get("columnA") or q.get("col_a") or q.get("list_a") or q.get("left")
+    raw_b = q.get("column_b") or q.get("columnB") or q.get("col_b") or q.get("list_b") or q.get("right")
+    raw_pairs = q.get("pairs") or q.get("match_pairs")
+    raw_matches = q.get("matches") or q.get("answer_map") or q.get("correct_matches")
+    raw_answer = q.get("answer")
+
+    col_a: list[str] = []
+    col_b: list[str] = []
+    came_from_pairs = False
+
+    if isinstance(raw_a, list) and isinstance(raw_b, list) and raw_a and raw_b:
+        col_a = [_strip_item_prefix(x) for x in raw_a if _strip_item_prefix(x)]
+        col_b = [_strip_item_prefix(x) for x in raw_b if _strip_item_prefix(x)]
+    elif isinstance(raw_pairs, list) and raw_pairs:
+        for p in raw_pairs:
+            if isinstance(p, dict):
+                a_val = p.get("left") or p.get("a") or p.get("term") or p.get("item") or p.get("question")
+                b_val = p.get("right") or p.get("b") or p.get("definition") or p.get("match") or p.get("answer")
+                if a_val and b_val:
+                    col_a.append(_strip_item_prefix(a_val))
+                    col_b.append(_strip_item_prefix(b_val))
+            elif isinstance(p, (list, tuple)) and len(p) >= 2:
+                col_a.append(_strip_item_prefix(p[0]))
+                col_b.append(_strip_item_prefix(p[1]))
+        if col_a and len(col_a) == len(col_b):
+            came_from_pairs = True
+
+    if not (col_a and col_b):
+        stem, inline_a, inline_b = _parse_inline_match_columns(question_text)
+        if inline_a and inline_b:
+            question_text = stem
+            col_a = inline_a
+            col_b = inline_b
+
+    if not (col_a and col_b):
+        return {
+            "question": question_text or "Match the following pairs:",
+            "column_a": [],
+            "column_b": [],
+            "matches": {},
+            "answer": _stringify_answer(raw_answer),
+        }
+
+    # Build matches mapping
+    if came_from_pairs:
+        matches = {str(i + 1): chr(65 + i) for i in range(len(col_b))}
+    else:
+        matches = _parse_match_answer_map(raw_matches, raw_answer, col_a, col_b)
+
+    # Shuffle Column B if pairs came in order or if the LLM left them trivially 1-A, 2-B, 3-C...
+    n = min(len(col_a), len(col_b))
+    is_identity = (
+        n >= 3
+        and len(matches) == n
+        and all(matches.get(str(i + 1)) == chr(65 + i) for i in range(n))
+    )
+    if (came_from_pairs or is_identity) and len(col_b) >= 2:
+        orig_order = list(range(len(col_b)))
+        rng = random.Random(f"{seed_idx}:{'|'.join(col_a)}")
+        shuffled = orig_order[:]
+        for _ in range(8):
+            rng.shuffle(shuffled)
+            if shuffled != orig_order:
+                break
+        if shuffled == orig_order:
+            shuffled = orig_order[1:] + orig_order[:1]
+        new_col_b = [col_b[i] for i in shuffled]
+        old_to_new_letter = {chr(65 + old_i): chr(65 + new_i) for new_i, old_i in enumerate(shuffled)}
+        col_b = new_col_b
+        matches = {k: old_to_new_letter[v] for k, v in matches.items() if v in old_to_new_letter}
+
+    ordered_keys = sorted(matches.keys(), key=lambda k: int(k) if k.isdigit() else 999)
+    formatted_answer = (
+        ", ".join(f"{k}-{matches[k]}" for k in ordered_keys)
+        if matches
+        else _stringify_answer(raw_answer)
+    )
+    # Strip any redundant inline "Column A ... Column B ..." tail if question already had clean stem
+    if len(question_text) > 120 and re.search(r"column\s*a", question_text, re.IGNORECASE):
+        stem, _, _ = _parse_inline_match_columns(question_text)
+        question_text = stem
+
+    return {
+        "question": question_text or "Match the following items in Column A with Column B:",
+        "column_a": col_a,
+        "column_b": col_b,
+        "matches": matches,
+        "answer": formatted_answer,
+    }
 
 
 def parse_quiz_json(raw_text: str, fallback_title: str = "Generated Quiz") -> dict[str, Any]:
@@ -490,25 +741,41 @@ def parse_quiz_json(raw_text: str, fallback_title: str = "Generated Quiz") -> di
             q_type = "short_answer"
         elif q_type in ("long", "essay", "la", "descriptive"):
             q_type = "long_answer"
+        elif q_type in (
+            "match", "matching", "match_pairs", "match-pairs", "match pair", "match pairs",
+            "match_the_following", "match-the-following", "match the following",
+            "match_following", "match-following",
+        ) or q_type.startswith("match"):
+            q_type = "match"
 
         options = q.get("options") if isinstance(q.get("options"), list) else []
         options = [str(o).strip() for o in options if str(o).strip()]
         marks = int(q.get("marks") or 1) if str(q.get("marks") or "1").isdigit() else 1
         total_marks += marks
-        normalized_qs.append(
-            {
-                "id": idx,
-                "type": q_type,
-                "marks": marks,
-                "difficulty": str(q.get("difficulty") or "medium").lower(),
-                "bloom_level": str(q.get("bloom_level") or ""),
-                "question": str(q.get("question") or "").strip(),
-                "options": options,
-                "answer": str(q.get("answer") or "").strip(),
-                "explanation": str(q.get("explanation") or "").strip(),
-                "source": str(q.get("source") or "").strip(),
-            }
-        )
+
+        base_q: dict[str, Any] = {
+            "id": idx,
+            "type": q_type,
+            "marks": marks,
+            "difficulty": str(q.get("difficulty") or "medium").lower(),
+            "bloom_level": str(q.get("bloom_level") or ""),
+            "question": str(q.get("question") or "").strip(),
+            "options": options,
+            "answer": _stringify_answer(q.get("answer")),
+            "explanation": str(q.get("explanation") or "").strip(),
+            "source": str(q.get("source") or "").strip(),
+        }
+
+        if q_type == "match":
+            norm_match = _normalize_match_question(q, idx)
+            base_q["question"] = norm_match["question"]
+            base_q["column_a"] = norm_match["column_a"]
+            base_q["column_b"] = norm_match["column_b"]
+            base_q["matches"] = norm_match["matches"]
+            base_q["answer"] = norm_match["answer"]
+            base_q["options"] = []
+
+        normalized_qs.append(base_q)
 
     return {
         "title": str(parsed.get("title") or fallback_title).strip(),
@@ -533,7 +800,17 @@ def quiz_to_markdown(quiz: dict[str, Any]) -> str:
     for q in quiz.get("questions", []):
         qtype = q.get("type", "mcq").replace("_", " ").title()
         lines.append(f"**Q{q['id']}.** ({qtype} · {q.get('marks', 1)} mark(s)) {q['question']}")
-        if q.get("options"):
+        if q.get("type") == "match" and q.get("column_a") and q.get("column_b"):
+            col_a = q["column_a"]
+            col_b = q["column_b"]
+            lines.append("")
+            lines.append("| Column A | Column B |")
+            lines.append("| --- | --- |")
+            for i in range(max(len(col_a), len(col_b))):
+                left = f"{i + 1}. {col_a[i]}" if i < len(col_a) else ""
+                right = f"{chr(65 + i)}. {col_b[i]}" if i < len(col_b) else ""
+                lines.append(f"| {left} | {right} |")
+        elif q.get("options"):
             for i, opt in enumerate(q["options"]):
                 lines.append(f"   - {chr(65 + i)}) {opt}")
         lines.append("")

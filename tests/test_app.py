@@ -662,6 +662,133 @@ def test_collect_entries_truncation_flag(monkeypatch):
     assert exact_truncated is False
 
 
+def test_drive_folder_path_tracking_and_storage(monkeypatch, client):
+    import asyncio
+
+    import backend.drive_sync as ds
+    from backend.storage import list_documents, replace_drive_documents
+
+    tree = {
+        "root": (
+            "Study-Material",
+            [
+                ds.DriveEntry("fld_dbms", "DBMS", "application/vnd.google-apps.folder", True, "https://drive.google.com/drive/folders/fld_dbms"),
+                ds.DriveEntry("f_root", "Syllabus.pdf", "application/pdf", False, "https://drive.google.com/file/d/f_root/view"),
+            ],
+        ),
+        "fld_dbms": (
+            "DBMS",
+            [
+                ds.DriveEntry("fld_u1", "Unit-1", "application/vnd.google-apps.folder", True, "https://drive.google.com/drive/folders/fld_u1"),
+                ds.DriveEntry("f_dbms", "DBMS-Notes.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", False, "https://drive.google.com/file/d/f_dbms/view"),
+            ],
+        ),
+        "fld_u1": (
+            "Unit-1",
+            [
+                ds.DriveEntry("f_er", "ER-Model.pdf", "application/pdf", False, "https://drive.google.com/file/d/f_er/view"),
+            ],
+        ),
+    }
+
+    async def fake_list_public(client_, folder_id, resource_key=None):
+        return tree[folder_id]
+
+    monkeypatch.setattr(ds, "_list_folder_public", fake_list_public)
+
+    folder_name, items, truncated = asyncio.run(ds._collect_entries(None, "root", None))
+    assert folder_name == "Study-Material"
+    assert not truncated
+    by_name = {it.name: it.folder_path for it in items}
+    assert by_name["Syllabus.pdf"] == ""
+    assert by_name["DBMS-Notes.docx"] == "DBMS"
+    assert by_name["ER-Model.pdf"] == "DBMS/Unit-1"
+
+    replace_drive_documents(
+        "root",
+        [
+            {
+                "external_id": it.file_id,
+                "name": it.name,
+                "folder_path": it.folder_path,
+                "mime_type": it.mime_type,
+                "source_url": it.source_url,
+                "unit_label": "General",
+                "chunks": [f"Sample text from {it.name}"],
+                "status": "indexed",
+            }
+            for it in items
+        ],
+    )
+    stored = {d["name"]: d["folder_path"] for d in list_documents()}
+    assert stored["DBMS-Notes.docx"] == "DBMS"
+    assert stored["ER-Model.pdf"] == "DBMS/Unit-1"
+    resp = client.get("/api/sources")
+    assert resp.status_code == 200
+    api_docs = {d["name"]: d["folder_path"] for d in resp.json()["documents"]}
+    assert api_docs["ER-Model.pdf"] == "DBMS/Unit-1"
+
+
+def test_match_question_normalization_and_markdown():
+    import json
+
+    from backend.llm import parse_quiz_json, quiz_to_markdown
+
+    payload = {
+        "title": "DBMS Match Quiz",
+        "questions": [
+            # 1) Alias type + structured pairs (should deterministically shuffle B & compute matches)
+            {
+                "type": "match_the_following",
+                "marks": 4,
+                "question": "Match the SQL concepts:",
+                "pairs": [
+                    {"left": "PRIMARY KEY", "right": "Uniquely identifies a row"},
+                    {"left": "FOREIGN KEY", "right": "Links two tables"},
+                    {"left": "VIEW", "right": "Virtual table"},
+                    {"left": "INDEX", "right": "Speeds up lookups"},
+                ],
+                "answer": {"1": "A", "2": "B", "3": "C", "4": "D"},
+            },
+            # 2) Inline Column A / Column B inside question string + alias 'matching'
+            {
+                "type": "matching",
+                "marks": 3,
+                "question": (
+                    "Match Column A with Column B:\n"
+                    "Column A:\n1. Stack\n2. Queue\n3. Tree\n"
+                    "Column B:\nA. FIFO\nB. Hierarchical\nC. LIFO"
+                ),
+                "answer": "1-C, 2-A, 3-B",
+            },
+        ],
+    }
+    quiz = parse_quiz_json(json.dumps(payload))
+    q1, q2 = quiz["questions"]
+
+    assert q1["type"] == "match"
+    assert q1["options"] == []
+    assert len(q1["column_a"]) == 4 and len(q1["column_b"]) == 4
+    # Must be shuffled (not trivially 1-A, 2-B, 3-C, 4-D)
+    assert not all(q1["matches"].get(str(i + 1)) == chr(65 + i) for i in range(4))
+    # Verify exact semantic mapping survived shuffling
+    b_for_pk = q1["column_b"][ord(q1["matches"]["1"]) - 65]
+    assert b_for_pk == "Uniquely identifies a row"
+    assert "{" not in q1["answer"]
+
+    assert q2["type"] == "match"
+    assert q2["column_a"] == ["Stack", "Queue", "Tree"]
+    assert q2["column_b"] == ["FIFO", "Hierarchical", "LIFO"]
+    assert q2["matches"] == {"1": "C", "2": "A", "3": "B"}
+    assert q2["answer"] == "1-C, 2-A, 3-B"
+
+    md = quiz_to_markdown(quiz)
+    assert "| Column A | Column B |" in md
+    assert "| 1. PRIMARY KEY |" in md
+    assert "1-C, 2-A, 3-B" in md
+
+
+
 
 
 

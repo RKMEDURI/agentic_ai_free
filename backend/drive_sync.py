@@ -76,6 +76,7 @@ class DriveEntry:
     source_url: str
     size_bytes: int = 0
     resource_key: str | None = None
+    folder_path: str = ""
 
 
 def parse_drive_folder_ref(raw: str) -> tuple[str, str | None]:
@@ -409,6 +410,7 @@ async def _collect_entries(
     resource_key: str | None = None,
     depth: int = 0,
     max_files: int | None = None,
+    current_path: str = "",
 ) -> tuple[str, list[DriveEntry], bool]:
     limit = MAX_FILES if max_files is None else max_files
     if api_key:
@@ -438,6 +440,8 @@ async def _collect_entries(
                 if remaining <= 0:
                     truncated = True
                     break
+                seg = (entry.name or "").strip().strip("/")
+                child_path = f"{current_path}/{seg}" if (current_path and seg) else (seg or current_path)
                 try:
                     _, sub_files, sub_truncated = await _collect_entries(
                         client,
@@ -446,6 +450,7 @@ async def _collect_entries(
                         entry.resource_key,
                         depth + 1,
                         max_files=remaining,
+                        current_path=child_path,
                     )
                     files.extend(sub_files)
                     if sub_truncated:
@@ -456,6 +461,7 @@ async def _collect_entries(
             if len(files) >= limit:
                 truncated = True
                 break
+            entry.folder_path = current_path
             files.append(entry)
         if len(files) > limit:
             truncated = True
@@ -479,13 +485,17 @@ async def sync_drive_folder(
         )
 
         async def process_entry(entry: DriveEntry) -> dict[str, Any]:
+            base_doc = {
+                "external_id": entry.file_id,
+                "name": entry.name,
+                "folder_path": entry.folder_path or "",
+                "source_url": entry.source_url,
+                "unit_label": detect_unit_label(entry.name),
+            }
             if _should_skip_filename(entry.name):
                 return {
-                    "external_id": entry.file_id,
-                    "name": entry.name,
+                    **base_doc,
                     "mime_type": entry.mime_type,
-                    "source_url": entry.source_url,
-                    "unit_label": detect_unit_label(entry.name),
                     "size_bytes": entry.size_bytes,
                     "char_count": 0,
                     "chunks": [],
@@ -494,11 +504,8 @@ async def sync_drive_folder(
                 }
             if entry.size_bytes and entry.size_bytes > MAX_FILE_BYTES:
                 return {
-                    "external_id": entry.file_id,
-                    "name": entry.name,
+                    **base_doc,
                     "mime_type": entry.mime_type,
-                    "source_url": entry.source_url,
-                    "unit_label": detect_unit_label(entry.name),
                     "size_bytes": entry.size_bytes,
                     "char_count": 0,
                     "chunks": [],
@@ -515,11 +522,8 @@ async def sync_drive_folder(
                     chunks = chunk_text(text)
                     if not chunks:
                         return {
-                            "external_id": entry.file_id,
-                            "name": entry.name,
+                            **base_doc,
                             "mime_type": eff_mime,
-                            "source_url": entry.source_url,
-                            "unit_label": detect_unit_label(entry.name),
                             "size_bytes": len(data),
                             "char_count": len(text),
                             "chunks": [],
@@ -527,11 +531,8 @@ async def sync_drive_folder(
                             "error_message": "No readable text found (possibly scanned image PDF)",
                         }
                     return {
-                        "external_id": entry.file_id,
-                        "name": entry.name,
+                        **base_doc,
                         "mime_type": eff_mime,
-                        "source_url": entry.source_url,
-                        "unit_label": detect_unit_label(entry.name),
                         "size_bytes": len(data),
                         "char_count": len(text),
                         "chunks": chunks,
@@ -541,11 +542,8 @@ async def sync_drive_folder(
                 except Exception as exc:
                     logger.warning("Failed to index Drive file %s: %s", entry.name, exc)
                     return {
-                        "external_id": entry.file_id,
-                        "name": entry.name,
+                        **base_doc,
                         "mime_type": entry.mime_type,
-                        "source_url": entry.source_url,
-                        "unit_label": detect_unit_label(entry.name),
                         "size_bytes": entry.size_bytes,
                         "char_count": 0,
                         "chunks": [],
