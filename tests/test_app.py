@@ -474,6 +474,78 @@ def test_unit_sort_order_for_teaching_diary():
     ]
 
 
+def test_curricular_plan_weekly_schedule_16_to_18_weeks(client):
+    tt = (
+        "Monday\n"
+        "Tuesday | CFOA - Theory\n"
+        "Wednesday | CFOA - Theory\n"
+        "Thursday\n"
+        "Friday | CFOA - Practical | CFOA - Practical\n"
+        "Saturday | CFOA - Theory"
+    )
+    resp = client.post(
+        "/api/schedule/preview",
+        json={
+            "doc_type": "curricular_plan",
+            "start_date": "2026-01-05",
+            "num_weeks": 17,
+            "timetable_text": tt,
+            "non_working_days_text": "2026-01-14 Sankranti\n2026-01-27 OD",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["week_count"] == 17
+    assert len(data["weeks"]) == 17
+    # Normal week has 5 hrs (Tue 1 + Wed 1 + Fri 2 + Sat 1)
+    assert data["weeks"][0]["hours_available"] == 5
+    # Week 2 includes Wed Jan 14 Sankranti -> 4 hrs
+    assert data["weeks"][1]["hours_available"] == 4
+    # Week 4 includes Tue Jan 27 OD -> 4 hrs
+    assert data["weeks"][3]["hours_available"] == 4
+    assert data["skipped_count"] == 2
+    assert data["total_hours"] == 17 * 5 - 2
+
+
+def test_curricular_plan_xlsx_exact_template(client):
+    from openpyxl import load_workbook
+
+    md = (
+        "## Curricular Plan\n"
+        "| S.No. | Month | Week (Start Date - End Date) | Hours Available | Paper | Topic Name | Additional Inputs / Value Addition | Curricular Activity - Activity | Curricular Activity - Hours Allotted | Co-curricular Activity - Activity | Co-curricular Activity - Hours Allotted |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| 1 | January | 05-Jan-2026 - 10-Jan-2026 | 5 | CFOA | Unit 1.1: Number Systems | Binary converter demo | Lecture & Worked Examples | 4 | Quiz & Group Discussion | 1 |\n"
+        "| 2 | January | 12-Jan-2026 - 17-Jan-2026 | 4 | CFOA | Unit 1.2: Base Conversions | Practice worksheet | Problem Solving | 3 | Peer Seminar | 1 |\n"
+    )
+    resp = client.post(
+        "/api/export/xlsx",
+        json={"title": "CFOA Curricular Plan", "markdown": md, "doc_type": "curricular_plan"},
+    )
+    assert resp.status_code == 200
+    wb = load_workbook(io.BytesIO(resp.content))
+    ws = wb["Curricular Plan"]
+    # Verify exact 2-row merged headers matching Curricular-Plan-Sample.pdf
+    assert ws.cell(row=2, column=1).value == "S.No."
+    assert ws.cell(row=2, column=2).value == "Month"
+    assert ws.cell(row=2, column=3).value == "Week (Start Date - End Date)"
+    assert ws.cell(row=2, column=4).value == "Hours Available"
+    assert ws.cell(row=2, column=5).value == "Paper"
+    assert ws.cell(row=2, column=6).value == "Topic Name"
+    assert ws.cell(row=2, column=7).value == "Additional Inputs / Value Addition"
+    assert ws.cell(row=2, column=8).value == "Curricular Activity"
+    assert ws.cell(row=3, column=8).value == "Activity"
+    assert ws.cell(row=3, column=9).value == "Hours Allotted"
+    assert ws.cell(row=2, column=10).value == "Co-curricular Activity"
+    assert ws.cell(row=3, column=10).value == "Activity"
+    assert ws.cell(row=3, column=11).value == "Hours Allotted"
+    # Verify Total row formulas
+    assert ws.cell(row=6, column=1).value == "Total"
+    assert ws.cell(row=6, column=4).value == "=SUM(D4:D5)"
+    assert ws.cell(row=6, column=9).value == "=SUM(I4:I5)"
+    assert ws.cell(row=6, column=11).value == "=SUM(K4:K5)"
+
+
+
 
 
 

@@ -301,11 +301,26 @@
                 <div id="studio-sources-picker" class="multi-picker"></div>
               </div>
 
-              <!-- Teaching Diary Dedicated Schedule Panel -->
+              <!-- Teaching Diary & Curricular Plan Shared Schedule Panel -->
               <div id="diary-schedule-panel" class="diary-panel hidden">
                 <div class="diary-panel-head">
-                  <strong>Teaching Diary Schedule &amp; Calendar</strong>
-                  <span class="hint-text">Select syllabus, timetable, class days &amp; non-working / on-duty dates</span>
+                  <strong id="schedule-panel-title">Teaching Diary Schedule &amp; Calendar</strong>
+                  <span id="schedule-panel-sub" class="hint-text">Select syllabus, timetable, class days &amp; non-working / on-duty dates</span>
+                </div>
+
+                <div id="curricular-weeks-row" class="grid-2 hidden">
+                  <div class="form-group">
+                    <label for="curricular-num-weeks">Number of Weeks (16–18)</label>
+                    <select id="curricular-num-weeks">
+                      <option value="16" selected>16 Weeks</option>
+                      <option value="17">17 Weeks</option>
+                      <option value="18">18 Weeks</option>
+                    </select>
+                  </div>
+                  <div class="form-group">
+                    <label for="curricular-hours-week">Default Hours / Week (if no timetable)</label>
+                    <input id="curricular-hours-week" type="number" min="1" max="20" value="4" />
+                  </div>
                 </div>
 
                 <div class="grid-2">

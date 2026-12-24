@@ -23,7 +23,7 @@ from .drive_sync import build_folder_url, parse_drive_folder_ref, sync_drive_fol
 from .excel_export import markdown_to_xlsx_bytes
 from .extractor import chunk_text, detect_unit_label, extract_text_from_bytes
 from .latex_utils import convert_latex_in_text
-from .schedule import build_teaching_calendar_summary
+from .schedule import build_teaching_calendar_summary, build_weekly_plan_schedule
 from .llm import (
     LLMNotConfiguredError,
     PROVIDER_CONFIGS,
@@ -232,6 +232,8 @@ class DocumentGenRequest(BaseModel):
     class_days: list[str] = Field(default_factory=list)
     timetable_text: str = ""
     non_working_days_text: str = ""
+    num_weeks: int = Field(default=16, ge=16, le=18)
+    hours_per_week: int = Field(default=4, ge=1, le=20)
     save_to_library: bool = True
 
 
@@ -241,6 +243,7 @@ class DocxExportRequest(BaseModel):
 
 
 class SchedulePreviewRequest(BaseModel):
+    doc_type: str = "teaching_diary"
     start_date: str = ""
     end_date: str = ""
     class_days: list[str] = Field(default_factory=list)
@@ -248,6 +251,8 @@ class SchedulePreviewRequest(BaseModel):
     timetable_doc_ids: list[str] = Field(default_factory=list)
     non_working_days_text: str = ""
     holiday_doc_ids: list[str] = Field(default_factory=list)
+    num_weeks: int = Field(default=16, ge=16, le=18)
+    hours_per_week: int = Field(default=4, ge=1, le=20)
 
 
 class TestLLMRequest(BaseModel):
@@ -767,6 +772,16 @@ async def api_schedule_preview(payload: SchedulePreviewRequest) -> dict[str, Any
     combined_tt = "\n".join(p for p in [payload.timetable_text, tt_extra] if p.strip())
     holiday_extra = _read_docs_text(payload.holiday_doc_ids, max_per_doc=5000) if payload.holiday_doc_ids else ""
     combined_holidays = "\n".join(p for p in [payload.non_working_days_text, holiday_extra] if p.strip())
+    if payload.doc_type == "curricular_plan":
+        return build_weekly_plan_schedule(
+            start_date_str=payload.start_date,
+            end_date_str=payload.end_date,
+            num_weeks=payload.num_weeks,
+            hours_per_week=payload.hours_per_week,
+            timetable_text=combined_tt,
+            class_days=payload.class_days,
+            non_working_text=combined_holidays,
+        )
     cal = build_teaching_calendar_summary(
         start_date_str=payload.start_date,
         end_date_str=payload.end_date,
@@ -835,22 +850,23 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
     )
 
     is_diary = payload.doc_type == "teaching_diary"
-    is_ordered_plan = payload.doc_type in ("teaching_diary", "curricular_plan")
+    is_curricular = payload.doc_type == "curricular_plan"
+    is_ordered_plan = is_diary or is_curricular
     # Avoid duplicating explicitly selected syllabus files in both context_block and syllabus section
     ref_ids = (
         [i for i in payload.source_doc_ids if i not in set(payload.syllabus_doc_ids)]
-        if (is_diary and payload.syllabus_doc_ids)
+        if (is_ordered_plan and payload.syllabus_doc_ids)
         else _merge_unique_ids(payload.source_doc_ids, payload.syllabus_doc_ids)
     )
     chunks = (
         _retrieve_balanced_chunks(
             query_str,
             ref_ids,
-            top_k=8 if is_diary else 12,
+            top_k=8 if is_ordered_plan else 12,
             extra_keywords=extra_kw,
             sort_by_unit=is_ordered_plan,
         )
-        if (not is_diary or ref_ids or not payload.syllabus_doc_ids)
+        if (not is_ordered_plan or ref_ids or not payload.syllabus_doc_ids)
         else []
     )
     all_citation_ids = _merge_unique_ids(
@@ -874,14 +890,14 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
                 })
                 cited_ids.add(extra_id)
 
-    context_block = format_context_block(chunks, max_total_chars=6500 if is_diary else 12000)
+    context_block = format_context_block(chunks, max_total_chars=6500 if is_ordered_plan else 12000)
 
-    # Structured Teaching Diary schedule assembly (strictly ordered by Unit!)
+    # Structured schedule assembly for Teaching Diary & 16-18 week Curricular Plan
     diary_schedule_block = ""
-    if is_diary:
+    if is_ordered_plan:
         parts: list[str] = []
         if payload.syllabus_doc_ids:
-            syl_text = _read_docs_text(payload.syllabus_doc_ids, max_per_doc=4800, sort_by_unit=True)
+            syl_text = _read_docs_text(payload.syllabus_doc_ids, max_per_doc=5200, sort_by_unit=True)
             if syl_text:
                 parts.append(f"### SYLLABUS SOURCES (IN UNIT ORDER)\n{syl_text}")
 
@@ -892,15 +908,31 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
 
         hol_file_text = _read_docs_text(payload.holiday_doc_ids, max_per_doc=3000) if payload.holiday_doc_ids else ""
         combined_holidays = "\n".join(p for p in [payload.non_working_days_text.strip(), hol_file_text] if p)
-        cal = build_teaching_calendar_summary(
-            start_date_str=payload.start_date,
-            end_date_str=payload.end_date,
-            timetable_text="\n".join(p for p in [payload.timetable_text, tt_file_text] if p),
-            class_days=payload.class_days,
-            non_working_text=combined_holidays,
-        )
-        if cal["prompt_block"]:
-            parts.append(f"### COMPUTED WORKING CALENDAR\n{cal['prompt_block']}")
+        combined_tt = "\n".join(p for p in [payload.timetable_text, tt_file_text] if p)
+
+        if is_curricular:
+            wk = build_weekly_plan_schedule(
+                start_date_str=payload.start_date,
+                end_date_str=payload.end_date,
+                num_weeks=payload.num_weeks,
+                hours_per_week=payload.hours_per_week,
+                timetable_text=combined_tt,
+                class_days=payload.class_days,
+                non_working_text=combined_holidays,
+            )
+            if wk["prompt_block"]:
+                parts.append(f"### WEEKLY SCHEDULE ({wk['week_count']} WEEKS)\n{wk['prompt_block']}")
+        else:
+            cal = build_teaching_calendar_summary(
+                start_date_str=payload.start_date,
+                end_date_str=payload.end_date,
+                timetable_text=combined_tt,
+                class_days=payload.class_days,
+                non_working_text=combined_holidays,
+            )
+            if cal["prompt_block"]:
+                parts.append(f"### COMPUTED WORKING CALENDAR\n{cal['prompt_block']}")
+
         if hol_file_text or payload.non_working_days_text.strip():
             raw_hol = "\n\n".join(p for p in [payload.non_working_days_text.strip(), hol_file_text] if p)
             parts.append(f"### RAW HOLIDAYS / NON-WORKING / ON-DUTY NOTES\n{raw_hol}")
@@ -920,7 +952,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         diary_schedule_block=diary_schedule_block,
     )
 
-    max_tokens = 3200 if payload.doc_type in ("teaching_diary", "curricular_plan") else 2800
+    max_tokens = 4200 if is_curricular else 3200 if is_diary else 2800
     try:
         res = await generate_text(
             messages,

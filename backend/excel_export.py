@@ -228,6 +228,146 @@ def _write_table_to_sheet(
     _configure_print(ws)
 
 
+def _is_curricular_template(headers: list[str], doc_type: str) -> bool:
+    """Detect the 11-column college Curricular Plan sample template."""
+    joined = " ".join(headers).lower()
+    return (
+        len(headers) >= 10
+        and "curricular activity" in joined
+        and "co-curricular" in joined
+    ) or (doc_type == "curricular_plan" and len(headers) == 11)
+
+
+def _maybe_number(val: str) -> Any:
+    s = (val or "").strip()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*(?:hrs?|hours?)?$", s, re.IGNORECASE)
+    if m:
+        num = float(m.group(1))
+        return int(num) if num.is_integer() else num
+    return val
+
+
+def _write_curricular_template_sheet(
+    ws,
+    title: str,
+    notes: list[str],
+    rows: list[list[str]],
+) -> None:
+    """Write the exact 11-column merged-header template matching Curricular-Plan-Sample.pdf."""
+    ncols = 11
+    r_idx = 1
+
+    # Title Banner
+    ws.cell(row=r_idx, column=1, value=_clean_cell_text(title or "Curricular Plan"))
+    ws.merge_cells(start_row=r_idx, start_column=1, end_row=r_idx, end_column=ncols)
+    t_cell = ws.cell(row=r_idx, column=1)
+    t_cell.font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    t_cell.fill = _HEADER_FILL
+    t_cell.alignment = Alignment(horizontal="left", vertical="center", indent=1)
+    ws.row_dimensions[r_idx].height = 28
+    r_idx += 1
+
+    for note in notes[:8]:
+        ws.cell(row=r_idx, column=1, value=note)
+        ws.merge_cells(start_row=r_idx, start_column=1, end_row=r_idx, end_column=ncols)
+        n_cell = ws.cell(row=r_idx, column=1)
+        n_cell.font = Font(name="Calibri", size=10, color=_MUTED_TEXT)
+        n_cell.fill = _SECTION_FILL
+        n_cell.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1)
+        ws.row_dimensions[r_idx].height = max(18, 15 * (len(note) // 110 + 1))
+        r_idx += 1
+
+    if notes:
+        r_idx += 1
+
+    h1, h2 = r_idx, r_idx + 1
+    top_headers = [
+        (1, "S.No."),
+        (2, "Month"),
+        (3, "Week (Start Date - End Date)"),
+        (4, "Hours Available"),
+        (5, "Paper"),
+        (6, "Topic Name"),
+        (7, "Additional Inputs / Value Addition"),
+    ]
+    for col, label in top_headers:
+        ws.cell(row=h1, column=col, value=label)
+        ws.merge_cells(start_row=h1, start_column=col, end_row=h2, end_column=col)
+        for rr in (h1, h2):
+            c = ws.cell(row=rr, column=col)
+            c.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+            c.fill = _HEADER_FILL
+            c.border = _CELL_BORDER
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    # Merged group headers matching Curricular-Plan-Sample.pdf
+    for start_col, grp_label in ((8, "Curricular Activity"), (10, "Co-curricular Activity")):
+        ws.cell(row=h1, column=start_col, value=grp_label)
+        ws.merge_cells(start_row=h1, start_column=start_col, end_row=h1, end_column=start_col + 1)
+        for cc in (start_col, start_col + 1):
+            c = ws.cell(row=h1, column=cc)
+            c.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+            c.fill = _HEADER_FILL
+            c.border = _CELL_BORDER
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for offset, sub_label in ((0, "Activity"), (1, "Hours Allotted")):
+            sc = ws.cell(row=h2, column=start_col + offset, value=sub_label)
+            sc.font = Font(name="Calibri", size=10, bold=True, color="FFFFFF")
+            sc.fill = _HEADER_FILL
+            sc.border = _CELL_BORDER
+            sc.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+
+    ws.row_dimensions[h1].height = 24
+    ws.row_dimensions[h2].height = 24
+
+    first_data_row = h2 + 1
+    ws.freeze_panes = ws.cell(row=first_data_row, column=1)
+    r_idx = first_data_row
+
+    for row_num, raw_row in enumerate(rows):
+        fill = _ALT_FILL if row_num % 2 == 1 else _WHITE_FILL
+        padded = raw_row + [""] * (ncols - len(raw_row))
+        max_lines = 1
+        for c_idx, raw_val in enumerate(padded[:ncols], start=1):
+            val = _maybe_number(raw_val) if c_idx in (1, 4, 9, 11) else raw_val
+            cell = ws.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = Font(name="Calibri", size=10, color=_TITLE_TEXT)
+            cell.fill = fill
+            cell.border = _CELL_BORDER
+            cell.alignment = Alignment(
+                horizontal="center" if c_idx in (1, 2, 4, 9, 11) else "left",
+                vertical="top",
+                wrap_text=True,
+            )
+            txt_s = str(val)
+            est_lines = max(txt_s.count("\n") + 1, (len(txt_s) // 28) + 1)
+            if est_lines > max_lines:
+                max_lines = est_lines
+        ws.row_dimensions[r_idx].height = min(140, max(22, max_lines * 15))
+        r_idx += 1
+
+    last_data_row = r_idx - 1
+    if last_data_row >= first_data_row:
+        ws.cell(row=r_idx, column=1, value="Total")
+        ws.merge_cells(start_row=r_idx, start_column=1, end_row=r_idx, end_column=3)
+        for c_idx in range(1, ncols + 1):
+            c = ws.cell(row=r_idx, column=c_idx)
+            c.font = Font(name="Calibri", size=10, bold=True, color=_TEAL_HEADER)
+            c.fill = _SECTION_FILL
+            c.border = _CELL_BORDER
+            c.alignment = Alignment(horizontal="center", vertical="center")
+        ws.cell(row=r_idx, column=4, value=f"=SUM(D{first_data_row}:D{last_data_row})")
+        ws.cell(row=r_idx, column=9, value=f"=SUM(I{first_data_row}:I{last_data_row})")
+        ws.cell(row=r_idx, column=11, value=f"=SUM(K{first_data_row}:K{last_data_row})")
+        ws.row_dimensions[r_idx].height = 24
+
+    # Tailored column widths matching the sample PDF proportions
+    widths = {1: 7, 2: 12, 3: 24, 4: 11, 5: 16, 6: 34, 7: 26, 8: 26, 9: 11, 10: 26, 11: 11}
+    for col_idx, w in widths.items():
+        ws.column_dimensions[get_column_letter(col_idx)].width = w
+    _configure_print(ws)
+
+
 def markdown_to_xlsx_bytes(title: str, markdown: str, doc_type: str = "") -> bytes:
     """Convert Markdown (Teaching Diary, Curricular Plan, etc.) into a formatted Excel (.xlsx) workbook."""
     sections = _parse_markdown_sections(markdown)
@@ -260,13 +400,21 @@ def markdown_to_xlsx_bytes(title: str, markdown: str, doc_type: str = "") -> byt
             ws.title = _sanitize_sheet_name(sheet_label, used_names)
             sheet_notes = (leading_notes + (sec.get("notes") or [])) if idx == 0 else (sec.get("notes") or [])
             display_title = f"{title} — {sec['heading']}" if (sec["heading"] and title and sec["heading"].lower() not in title.lower()) else (sec["heading"] or title or default_main_name)
-            _write_table_to_sheet(
-                ws,
-                display_title,
-                sheet_notes,
-                sec["table"]["headers"],
-                sec["table"]["rows"],
-            )
+            if _is_curricular_template(sec["table"]["headers"], doc_type):
+                _write_curricular_template_sheet(
+                    ws,
+                    display_title,
+                    sheet_notes,
+                    sec["table"]["rows"],
+                )
+            else:
+                _write_table_to_sheet(
+                    ws,
+                    display_title,
+                    sheet_notes,
+                    sec["table"]["headers"],
+                    sec["table"]["rows"],
+                )
 
         # Put remaining non-table sections (remarks, references, unit summaries) on a Summary sheet
         trailing_notes: list[dict[str, Any]] = []

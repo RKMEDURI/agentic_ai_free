@@ -572,12 +572,20 @@ DOC_TYPE_TEMPLATES: dict[str, str] = {
         "- Keep every table row on a single line (no blank lines inside tables) so it exports cleanly to Excel (.xlsx)."
     ),
     "curricular_plan": (
-        "Create a complete, Excel-ready Curricular / Lesson Plan featuring these clearly titled Markdown table sections:\n"
-        "1. `## Course Outcomes` — brief Course Overview & numbered Course Outcomes (CO1–CO5) table (`| CO | Outcome Statement | Bloom's Level |`).\n"
-        "2. `## Curricular Plan` — Unit-wise/Week-wise Schedule table strictly in ascending Unit order (`| Week | Session # | Unit | Topic | Pedagogy / Method | Teaching Aid | Assessment | Hours | Reference File |`).\n"
-        "3. `## Assessment Blueprint` — Internal/External assessment table (`| Component | Units Covered | Weightage | Method |`).\n"
-        "4. `## References` — Reference materials list.\n"
-        "Keep every table row on a single line so it exports cleanly to Excel (.xlsx)."
+        "Create a complete, Excel-ready week-based **Curricular Plan** spanning **16 to 18 weeks** "
+        "matching the exact 11-column college template below.\n"
+        "Output this primary table section FIRST with these EXACT 11 column headers:\n"
+        "`## Curricular Plan`\n"
+        "`| S.No. | Month | Week (Start Date - End Date) | Hours Available | Paper | Topic Name | Additional Inputs / Value Addition | Curricular Activity - Activity | Curricular Activity - Hours Allotted | Co-curricular Activity - Activity | Co-curricular Activity - Hours Allotted |`\n"
+        "Followed by a concise summary table `## Unit-wise Summary` (`| Unit | Key Topics | Weeks Covered | Hours |`).\n"
+        "CRITICAL RULES:\n"
+        "- Generate EXACTLY the number of weekly rows listed in the provided WEEKLY SCHEDULE block (16 to 18 weeks, one row per week, S.No. 1 through N).\n"
+        "- Copy `S.No.`, `Month`, `Week (Start Date - End Date)`, and `Hours Available` EXACTLY from the provided schedule block (if a week has holidays/OD days, reflect the reduced hours and mention them briefly if helpful).\n"
+        "- Progress `Topic Name` STRICTLY in ascending Unit order (Unit 1 → Unit 2 → Unit 3 → Unit 4 → Unit 5, followed by Revision / Practicals / Internal Assessment).\n"
+        "- Use concise numeric values ONLY (e.g., `2`, `3`, `1`, `0`) in `Hours Available` and both `Hours Allotted` columns so Excel `=SUM()` formulas calculate accurately.\n"
+        "- Make sure `Curricular Activity - Hours Allotted` + `Co-curricular Activity - Hours Allotted` does NOT exceed `Hours Available` (when a week has 0 hours, write `Holiday / Non-working`).\n"
+        "- Fill `Additional Inputs / Value Addition` with meaningful real-world links, videos, case studies, or hands-on tips; fill `Curricular Activity` with classroom methods (lecture, demo, lab, quiz, problem solving) and `Co-curricular Activity` with seminars, group discussions, mini-projects, workshops, or guest lectures.\n"
+        "- Keep every table row on a single line so it exports cleanly into the merged-header Excel (.xlsx) template."
     ),
     "assignment": (
         "Create a ready-to-distribute Student Assignment Sheet including: Title, Learning Objectives, "

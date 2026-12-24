@@ -1239,15 +1239,17 @@
     const start = $('#diary-start-date').value;
     const end = $('#diary-end-date').value;
     const out = $('#diary-preview-result');
-    if (!start || !end) {
+    const isCurricular = state.studioDocType === 'curricular_plan';
+    if (!isCurricular && (!start || !end)) {
       out.textContent = 'Select a start date and end date first.';
       return;
     }
-    out.textContent = 'Calculating working days...';
+    out.textContent = isCurricular ? 'Calculating weekly schedule...' : 'Calculating working days...';
     try {
       const cal = await apiFetch('/api/schedule/preview', {
         method: 'POST',
         body: JSON.stringify({
+          doc_type: state.studioDocType,
           start_date: start,
           end_date: end,
           class_days: getSelectedDiaryDays(),
@@ -1255,9 +1257,15 @@
           timetable_doc_ids: Array.from(state.pickers.diaryTimetable),
           non_working_days_text: $('#diary-nonworking-text').value.trim(),
           holiday_doc_ids: Array.from(state.pickers.diaryHolidays),
+          num_weeks: parseInt($('#curricular-num-weeks')?.value || '16', 10),
+          hours_per_week: Math.max(1, parseInt($('#curricular-hours-week')?.value || '4', 10)),
         }),
       });
-      out.textContent = `${cal.session_count} valid teaching sessions · ${cal.skipped_count} holiday/OD days skipped`;
+      if (isCurricular) {
+        out.textContent = `${cal.week_count} weeks · ${cal.total_hours} total hours available · ${cal.skipped_count} holiday/OD class days skipped`;
+      } else {
+        out.textContent = `${cal.session_count} valid teaching sessions · ${cal.skipped_count} holiday/OD days skipped`;
+      }
     } catch (err) {
       out.textContent = err.message;
     }
@@ -1272,7 +1280,7 @@
     btn.textContent = t('generating');
 
     try {
-      const isDiary = state.studioDocType === 'teaching_diary';
+      const isScheduleDoc = state.studioDocType === 'teaching_diary' || state.studioDocType === 'curricular_plan';
       const body = {
         doc_type: state.studioDocType,
         title: $('#studio-title').value.trim(),
@@ -1285,7 +1293,7 @@
         source_doc_ids: Array.from(state.pickers.studioSources),
         save_to_library: true,
       };
-      if (isDiary) {
+      if (isScheduleDoc) {
         body.syllabus_doc_ids = Array.from(state.pickers.diarySyllabus);
         body.timetable_doc_ids = Array.from(state.pickers.diaryTimetable);
         body.holiday_doc_ids = Array.from(state.pickers.diaryHolidays);
@@ -1294,6 +1302,8 @@
         body.class_days = getSelectedDiaryDays();
         body.timetable_text = $('#diary-timetable-text').value.trim();
         body.non_working_days_text = $('#diary-nonworking-text').value.trim();
+        body.num_weeks = parseInt($('#curricular-num-weeks')?.value || '16', 10);
+        body.hours_per_week = Math.max(1, parseInt($('#curricular-hours-week')?.value || '4', 10));
       }
       const data = await apiFetch('/api/generate/document', {
         method: 'POST',
@@ -1597,8 +1607,19 @@
         $$('#doc-type-grid .doc-type-card').forEach((c) => c.classList.remove('active'));
         card.classList.add('active');
         state.studioDocType = card.dataset.docType;
+        const isDiary = state.studioDocType === 'teaching_diary';
+        const isCurricular = state.studioDocType === 'curricular_plan';
         $('#custom-type-group').classList.toggle('hidden', state.studioDocType !== 'custom');
-        $('#diary-schedule-panel').classList.toggle('hidden', state.studioDocType !== 'teaching_diary');
+        $('#diary-schedule-panel').classList.toggle('hidden', !(isDiary || isCurricular));
+        $('#curricular-weeks-row').classList.toggle('hidden', !isCurricular);
+        $('#schedule-panel-title').textContent = isCurricular
+          ? 'Curricular Plan Weekly Schedule (16–18 Weeks)'
+          : 'Teaching Diary Schedule & Calendar';
+        $('#schedule-panel-sub').textContent = isCurricular
+          ? 'Generates exact 11-column template matching your college sample (Excel .xlsx with merged headers & totals)'
+          : 'Select syllabus, timetable, class days & non-working / on-duty dates';
+        $('#diary-preview-btn').textContent = isCurricular ? 'Preview 16–18 Week Schedule' : 'Preview Working Days';
+        $('#diary-preview-result').textContent = '';
       });
     });
     $('#diary-preview-btn')?.addEventListener('click', handleDiaryPreview);
