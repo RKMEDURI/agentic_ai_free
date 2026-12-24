@@ -896,6 +896,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
 
     # Structured schedule assembly for Teaching Diary & 16-18 week Curricular Plan
     diary_schedule_block = ""
+    diary_session_count = 0
     if is_ordered_plan:
         parts: list[str] = []
         if payload.syllabus_doc_ids:
@@ -932,8 +933,14 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
                 class_days=payload.class_days,
                 non_working_text=combined_holidays,
             )
+            diary_session_count = int(cal.get("session_count") or 0)
             if cal["prompt_block"]:
-                parts.append(f"### COMPUTED WORKING CALENDAR\n{cal['prompt_block']}")
+                concise_note = (
+                    f"\n(Note: {diary_session_count} sessions — keep each table cell concise so all rows complete cleanly.)\n"
+                    if diary_session_count >= 35
+                    else ""
+                )
+                parts.append(f"### COMPUTED WORKING CALENDAR{concise_note}\n{cal['prompt_block']}")
 
         if hol_file_text or payload.non_working_days_text.strip():
             raw_hol = "\n\n".join(p for p in [payload.non_working_days_text.strip(), hol_file_text] if p)
@@ -954,7 +961,12 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         diary_schedule_block=diary_schedule_block,
     )
 
-    max_tokens = 4200 if is_curricular else 3200 if is_diary else 2800
+    if is_diary:
+        max_tokens = min(7000, max(4800, diary_session_count * 85 + 1000))
+    elif is_curricular:
+        max_tokens = 5500
+    else:
+        max_tokens = 4096
     try:
         res = await generate_text(
             messages,
@@ -964,7 +976,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
             openrouter_api_key=cfg["openrouter_api_key"],
             temperature=0.35,
             max_tokens=max_tokens,
-            total_budget_seconds=75.0,
+            total_budget_seconds=78.0,
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Document generation failed: {exc}") from exc

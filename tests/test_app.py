@@ -844,6 +844,76 @@ def test_drive_403_falls_back_to_public_download(monkeypatch):
     assert any("drive.usercontent.google.com" in u for u in calls)
 
 
+def test_groq_reasoning_effort_low_and_combined_errors(monkeypatch):
+    import asyncio
+
+    import httpx
+    import backend.llm as llm
+
+    seen_payloads = []
+
+    class FakeResp:
+        def __init__(self, status_code, data):
+            self.status_code = status_code
+            self._data = data
+            self.text = str(data)
+
+        def json(self):
+            return self._data
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            seen_payloads.append(dict(json or {}))
+            if len(seen_payloads) == 1:
+                return FakeResp(400, {"error": {"message": "Unknown reasoning_effort field"}})
+            return FakeResp(200, {"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    out = asyncio.run(
+        llm._call_provider(
+            "groq",
+            "gsk_test",
+            "openai/gpt-oss-120b",
+            [{"role": "user", "content": "hi"}],
+            max_tokens=5000,
+        )
+    )
+    assert out == "OK"
+    assert seen_payloads[0].get("reasoning_effort") == "low"
+    assert "reasoning_effort" not in seen_payloads[1]
+
+    async def fake_fail(provider, key, model, messages, **kwargs):
+        raise RuntimeError(f"{provider} ({model}) failed")
+
+    monkeypatch.setattr(llm, "_call_provider", fake_fail)
+    try:
+        asyncio.run(
+            llm.generate_text(
+                [{"role": "user", "content": "hi"}],
+                primary_provider="groq",
+                primary_model="openai/gpt-oss-120b",
+                groq_api_key="gsk_test",
+                openrouter_api_key="sk-or-test",
+            )
+        )
+        assert False, "Expected RuntimeError"
+    except RuntimeError as exc:
+        msg = str(exc)
+        assert "Primary error:" in msg
+        assert "groq (openai/gpt-oss-120b)" in msg
+        assert "openrouter (openrouter/free)" in msg
+
+
+
 
 
 

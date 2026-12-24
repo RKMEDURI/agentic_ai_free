@@ -135,12 +135,19 @@ async def _call_provider(
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    used_model = payload["model"]
+    if provider == "groq" and used_model.startswith("openai/gpt-oss-"):
+        payload["reasoning_effort"] = "low"
     if json_mode and provider == "groq":
         payload["response_format"] = {"type": "json_object"}
 
     timeout = httpx.Timeout(connect=12.0, read=42.0, write=15.0, pool=12.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(cfg["base_url"], headers=headers, json=payload)
+        # If a provider/model rejects reasoning_effort, retry once without it
+        if resp.status_code == 400 and "reasoning_effort" in payload and "reasoning" in resp.text.lower():
+            payload.pop("reasoning_effort", None)
+            resp = await client.post(cfg["base_url"], headers=headers, json=payload)
 
     if resp.status_code != 200:
         detail = resp.text[:300]
@@ -226,6 +233,7 @@ async def generate_text(
 
     deadline = time.monotonic() + total_budget_seconds
     last_error: Exception | None = None
+    first_error: Exception | None = None
     openrouter_daily_exhausted = False
     for provider, key, model in candidates:
         if provider == "openrouter" and openrouter_daily_exhausted:
@@ -257,6 +265,8 @@ async def generate_text(
                     "Add a free Groq API key (console.groq.com — no credit card needed, much higher "
                     "daily limits & faster responses) in Settings or GROQ_API_KEY env var."
                 )
+                if first_error is None:
+                    first_error = last_error
                 continue
             # If Groq rejected json_mode on a particular model, retry once without it
             if json_mode and provider == "groq":
@@ -276,9 +286,15 @@ async def generate_text(
                     return result
                 except Exception as retry_exc:
                     last_error = retry_exc
+                    if first_error is None:
+                        first_error = retry_exc
                     continue
+            if first_error is None:
+                first_error = exc
             last_error = exc
 
+    if first_error and last_error and str(first_error) != str(last_error):
+        raise RuntimeError(f"{last_error} | Primary error: {first_error}")
     raise RuntimeError(str(last_error) if last_error else "All AI providers failed.")
 
 
@@ -846,6 +862,7 @@ DOC_TYPE_TEMPLATES: dict[str, str] = {
         "CRITICAL RULES:\n"
         "- STRICT UNIT ORDER: Progress sequentially from Unit 1 (1.1, 1.2, 1.3, 1.4...) through Unit 2, Unit 3, Unit 4, Unit 5 (and Lab/Practical sessions in syllabus order). NEVER jump ahead to later units or reorder topics out of sequence.\n"
         "- ONLY schedule classes on the exact valid working teaching dates listed in the schedule block; NEVER place a class on a listed holiday, non-working day, or on-duty (OD) day.\n"
+        "- Keep each cell concise (short phrase, 3–8 words) when there are 30+ sessions so the ENTIRE table finishes cleanly without truncation.\n"
         "- Keep every table row on a single line (no blank lines inside tables) so it exports cleanly to Excel (.xlsx)."
     ),
     "curricular_plan": (
