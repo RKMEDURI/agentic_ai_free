@@ -1031,6 +1031,70 @@ def test_reject_truncated_and_provider_reasoning_flags(monkeypatch):
     assert seen[1].get("reasoning") == {"effort": "low"}
 
 
+def test_diary_grounding_prompt_and_subject_aware_syllabus(client):
+    from backend.llm import build_document_prompts
+    from backend.main import _read_relevant_docs_text
+    from backend.storage import replace_drive_documents
+
+    # 1) Prompt must NEVER say "No course files synced yet" when syllabus text is present,
+    #    and must explicitly forbid inventing unmentioned topics.
+    msgs = build_document_prompts(
+        doc_type="teaching_diary",
+        title="Data Science",
+        topic="Data Science",
+        custom_type_label="",
+        extra_instructions="",
+        duration_or_length="",
+        audience_level="",
+        language="en",
+        course_title="Study-Material",
+        context_block="",
+        diary_schedule_block="### SYLLABUS SOURCES\nUnit 1: Python Basics\nUnit 2: Pandas & Visualization",
+        compact_diary_count=30,
+        has_syllabus_text=True,
+    )
+    sys_msg, usr_msg = msgs[0]["content"], msgs[1]["content"]
+    assert "No course files synced yet" not in usr_msg
+    assert "generate a well-structured template" not in usr_msg
+    assert "STRICTLY use ONLY the units, topics, and subtopics" in sys_msg
+    assert "NEVER invent" in sys_msg
+    assert "Data Science" in sys_msg
+
+    # 2) Multi-subject syllabus PDF: Data Science section sits far past char 12,000,
+    #    yet _read_relevant_docs_text must retrieve the Data Science chunks + continuation in order.
+    filler = "C Programming loops arrays pointers structures functions. " * 40
+    ds_part1 = "Paper: Data Science\nUnit 1: Statistical Foundations and EDA\nUnit 2: Python Pandas"
+    ds_part2 = "Unit 3: Data Visualization with Matplotlib\nUnit 4: Regression Models\nUnit 5: Evaluation Metrics"
+    chunks = [filler, filler, filler, filler, filler, ds_part1, ds_part2]
+    replace_drive_documents(
+        "test-grounding",
+        [
+            {
+                "id": "drv_multisyl",
+                "external_id": "multisyl",
+                "name": "All-Subjects-Syllabus.pdf",
+                "folder_path": "",
+                "mime_type": "application/pdf",
+                "unit_label": "Syllabus",
+                "chunks": chunks,
+                "status": "indexed",
+            }
+        ],
+    )
+    text, used = _read_relevant_docs_text(
+        ["drv_multisyl"],
+        query_hint="Data Science",
+        max_total_chars=2500,
+        max_per_doc=2500,
+        sort_by_unit=True,
+    )
+    assert len(used) == 1
+    assert "Unit 1: Statistical Foundations and EDA" in text
+    assert "Unit 5: Evaluation Metrics" in text
+    assert text.index("Unit 1:") < text.index("Unit 5:")
+
+
+
 
 
 

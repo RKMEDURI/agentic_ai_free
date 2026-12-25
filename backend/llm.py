@@ -922,36 +922,50 @@ def build_document_prompts(
     context_block: str,
     diary_schedule_block: str = "",
     compact_diary_count: int = 0,
+    has_syllabus_text: bool = False,
 ) -> list[dict[str, str]]:
     lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en"])
     template_guide = DOC_TYPE_TEMPLATES.get(doc_type, DOC_TYPE_TEMPLATES["custom"])
     doc_label = custom_type_label.strip() if doc_type == "custom" and custom_type_label.strip() else doc_type.replace("_", " ").title()
+    target_subject = (title or topic or course_title).strip()
 
     if doc_type == "teaching_diary" and compact_diary_count > 0:
         system_prompt = (
-            f"You are VidyaAI, an expert academic planner for {course_title}.\n"
+            f"You are VidyaAI, an expert academic planner for {target_subject}.\n"
             f"Produce EXACTLY {compact_diary_count} concise teaching-diary session plan lines — "
             "ONE single line per session, numbered 1 through "
-            f"{compact_diary_count}, STRICTLY in ascending Unit order (Unit 1 → Unit 2 → Unit 3 → Unit 4 → Unit 5, then Lab/Revision).\n"
+            f"{compact_diary_count}, STRICTLY in ascending Unit order matching the provided syllabus/sources.\n"
             "EXACT OUTPUT FORMAT (NO headers, NO markdown fences, NO dates, NO commentary — ONLY the pipe-delimited lines):\n"
             "Session# | Unit | Topic (4–8 words) | Teaching Method & Aids (3–6 words) | Student Activity (3–6 words)\n"
-            "Example:\n"
-            "1 | Unit 1 | 1.1 Introduction to Data Science | Lecture & PPT slides | Think-pair-share\n"
-            "2 | Unit 1 | 1.2 Data Science Lifecycle | Lecture & Whiteboard | 5-Q concept quiz\n"
-            "RULES:\n"
+            "Format template:\n"
+            "1 | Unit 1 | <Exact subtopic 1 from provided source> | Lecture & Slides | Concept check\n"
+            "2 | Unit 1 | <Exact subtopic 2 from provided source> | Lecture & Examples | Practice problems\n"
+            "CRITICAL GROUNDING RULES (DO NOT VIOLATE):\n"
+            "- STRICTLY use ONLY the units, topics, and subtopics explicitly present in the provided SYLLABUS SOURCES "
+            "and/or COURSE SOURCE EXCERPTS below.\n"
+            "- NEVER invent, assume, or pad with outside textbook topics that are NOT written in the provided documents "
+            "(for example, do NOT add Hadoop, MapReduce, Spark, Hive, Cloud, etc. unless they explicitly appear in the sources).\n"
+            f"- If a provided syllabus covers multiple subjects, extract ONLY the units/topics belonging to '{target_subject}'.\n"
+            "- If there are more teaching sessions than listed subtopics, split the EXISTING syllabus subtopics across "
+            "multiple sessions (e.g., 'Part 1: Theory', 'Part 2: Examples', 'Practice / Problem Solving', 'Lab / Demo', "
+            "'Unit Revision & Assessment') instead of inventing new topics.\n"
             "- Output EVERY single session from 1 to "
             f"{compact_diary_count} without skipping, stopping early, or adding prose.\n"
-            "- Follow the syllabus strictly in ascending Unit order.\n"
             "- Use plain Unicode math symbols instead of LaTeX ($...$).\n"
             f"- LANGUAGE: {lang_rule}"
         )
     else:
         system_prompt = (
-            f"You are VidyaAI, an expert academic document generator for {course_title}.\n"
+            f"You are VidyaAI, an expert academic document generator for {target_subject}.\n"
             f"Document Type: {doc_label}\n"
             f"Structure Guidance: {template_guide}\n"
             "RULES:\n"
-            "- Ground all factual content in the provided Google Drive course source excerpts.\n"
+            "- STRICT GROUNDING: Base ALL units, topics, and factual content ONLY on the provided Google Drive "
+            "SYLLABUS SOURCES and/or COURSE SOURCE EXCERPTS below. Do NOT invent or add outside syllabus topics "
+            "that are not present in the provided documents.\n"
+            f"- If the provided sources contain multiple subjects, include ONLY content relevant to '{target_subject}'.\n"
+            "- If more sessions/weeks exist than listed subtopics, expand the existing topics (Part 1/2, Examples, "
+            "Practice, Lab, Revision) rather than introducing unmentioned topics.\n"
             "- Cite source filenames like [Unit-1.1.docx] where appropriate.\n"
             "- Output clean, polished, print-ready Markdown with clear headings, tables, and bullet points.\n"
             "- MATH & FORMATTING: Do NOT emit raw LaTeX delimiters like $...$ or commands like \\times, \\rightarrow. "
@@ -966,6 +980,14 @@ def build_document_prompts(
         else ""
     )
 
+    if context_block:
+        source_section = f"\nCOURSE SOURCE EXCERPTS:\n{context_block}"
+    elif has_syllabus_text:
+        # Never tell the model "no course files synced yet" when SYLLABUS SOURCES are already above!
+        source_section = "\n(Use STRICTLY the SYLLABUS SOURCES listed above — do NOT add outside topics.)"
+    else:
+        source_section = "\nCOURSE SOURCE EXCERPTS:\n(No course files selected/synced — clearly note that no source document was provided.)"
+
     user_prompt = (
         f"Requested Document Title: {title or f'{doc_label} — {topic or course_title}'}\n"
         f"Topic / Unit Scope: {topic or 'All selected course materials'}\n"
@@ -973,8 +995,7 @@ def build_document_prompts(
         f"Length / Duration / Scope: {duration_or_length or 'Standard comprehensive length'}\n"
         + (f"Specific Teacher Instructions: {extra_instructions}\n" if extra_instructions else "")
         + schedule_section
-        + "\nCOURSE SOURCE EXCERPTS:\n"
-        + (context_block or "(No course files synced yet — generate a well-structured template on the requested topic.)")
+        + source_section
     )
     return [
         {"role": "system", "content": system_prompt},

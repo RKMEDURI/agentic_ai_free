@@ -47,6 +47,7 @@ from .storage import (
     delete_document,
     delete_setting,
     get_artifact,
+    get_chunks,
     get_corpus_stats,
     get_document,
     get_document_preview,
@@ -743,6 +744,108 @@ def _read_docs_text(doc_ids: list[str], max_per_doc: int = 5000, sort_by_unit: b
     return "\n\n---\n\n".join(blocks)
 
 
+def _select_doc_excerpt_in_order(
+    doc_id: str,
+    query_hint: str,
+    max_chars: int,
+) -> str:
+    """Return full doc text when it fits; otherwise keep matching subject chunks + neighbors in order."""
+    chunks = get_chunks([doc_id])
+    if not chunks:
+        return ""
+    chunks.sort(key=lambda ch: int(ch.get("chunk_index") or 0))
+    full_text = "\n\n".join((ch.get("content") or "").strip() for ch in chunks if (ch.get("content") or "").strip())
+    if len(full_text) <= max_chars:
+        return full_text
+
+    # Score chunks against the requested subject/topic (e.g., "Data Science") so multi-subject
+    # syllabus PDFs don't lose the target course past the first few pages.
+    q_tokens = set(re.findall(r"[a-zA-Z0-9\u0900-\u097f\u0c00-\u0c7f]+", (query_hint or "").lower()))
+    stop = {
+        "the", "and", "for", "with", "from", "teaching", "diary", "curricular", "plan",
+        "syllabus", "unit", "units", "course", "subject", "notes", "semester", "paper",
+        "odd", "even", "all", "selected", "materials", "overview", "key", "concepts",
+        "undergraduate", "diploma", "students", "standard", "comprehensive", "length",
+    }
+    q_tokens = {t for t in q_tokens if len(t) > 2 and t not in stop}
+    q_phrase = re.sub(r"\s+", " ", (query_hint or "").lower()).strip()
+
+    chosen_indices: list[int] = []
+    if q_tokens:
+        scores: list[tuple[float, int]] = []
+        for idx, ch in enumerate(chunks):
+            txt_l = (ch.get("content") or "").lower()
+            score = 0.0
+            if len(q_phrase) >= 4 and q_phrase in txt_l:
+                score += 8.0
+            for tok in q_tokens:
+                hits = txt_l.count(tok)
+                if hits:
+                    score += min(4.0, hits * 1.5)
+            if score > 0:
+                scores.append((score, idx))
+        if scores:
+            scores.sort(key=lambda pair: pair[0], reverse=True)
+            selected_set: set[int] = set()
+            used = 0
+            # Pull top matching chunks along with their immediate next chunk (continuations of unit lists)
+            for _, idx in scores:
+                for cand in (idx, idx + 1):
+                    if cand < 0 or cand >= len(chunks) or cand in selected_set:
+                        continue
+                    piece_len = len((chunks[cand].get("content") or "").strip())
+                    if selected_set and used + piece_len + 2 > max_chars:
+                        continue
+                    selected_set.add(cand)
+                    used += piece_len + 2
+                if used >= max_chars:
+                    break
+            chosen_indices = sorted(selected_set)
+
+    if chosen_indices:
+        parts = [(chunks[i].get("content") or "").strip() for i in chosen_indices]
+        return "\n\n".join(p for p in parts if p)[:max_chars]
+
+    # Fallback: preserve opening content + unit headings throughout the document
+    return full_text[:max_chars]
+
+
+def _read_relevant_docs_text(
+    doc_ids: list[str],
+    *,
+    query_hint: str = "",
+    max_total_chars: int = 12000,
+    max_per_doc: int = 12000,
+    sort_by_unit: bool = True,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Read selected documents fairly in unit order with subject-aware excerpting."""
+    ordered_ids = _sort_doc_ids_by_unit(doc_ids) if sort_by_unit else doc_ids
+    valid_ids = [did for did in ordered_ids if get_document(did)]
+    if not valid_ids:
+        return "", []
+
+    per_doc_budget = min(max_per_doc, max(800, max_total_chars // len(valid_ids)))
+    blocks: list[str] = []
+    docs_used: list[dict[str, Any]] = []
+    total_used = 0
+    for did in valid_ids:
+        doc = get_document(did)
+        if not doc:
+            continue
+        remaining = max_total_chars - total_used
+        if remaining < 300 and blocks:
+            break
+        budget = min(per_doc_budget, remaining) if blocks else min(max_per_doc, max_total_chars)
+        txt = _select_doc_excerpt_in_order(did, query_hint, max_chars=budget)
+        if txt.strip():
+            unit = f" | {doc['unit_label']}" if doc.get("unit_label") else ""
+            block = f"[{doc['name']}{unit}]\n{txt.strip()}"
+            blocks.append(block)
+            docs_used.append(doc)
+            total_used += len(block) + 7
+    return "\n\n---\n\n".join(blocks), docs_used
+
+
 def _retrieve_balanced_chunks(
     query_str: str,
     doc_ids: list[str],
@@ -859,30 +962,67 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
     is_diary = payload.doc_type == "teaching_diary"
     is_curricular = payload.doc_type == "curricular_plan"
     is_ordered_plan = is_diary or is_curricular
+    subject_hint = " ".join(p for p in [payload.topic, payload.title] if p).strip()
+
     # Avoid duplicating explicitly selected syllabus files in both context_block and syllabus section
     ref_ids = (
         [i for i in payload.source_doc_ids if i not in set(payload.syllabus_doc_ids)]
         if (is_ordered_plan and payload.syllabus_doc_ids)
         else _merge_unique_ids(payload.source_doc_ids, payload.syllabus_doc_ids)
     )
-    chunks = (
-        _retrieve_balanced_chunks(
+
+    chunks: list[dict[str, Any]] = []
+    context_block = ""
+    citations: list[dict[str, Any]] = []
+    if is_ordered_plan:
+        # When teacher selects specific reference sources for a Teaching Diary / Curricular Plan,
+        # read every selected source in strict unit order (subject-aware if docs are large).
+        if ref_ids:
+            ref_budget = 6500 if payload.syllabus_doc_ids else 12000
+            context_block, ref_docs = _read_relevant_docs_text(
+                ref_ids,
+                query_hint=subject_hint,
+                max_total_chars=ref_budget,
+                max_per_doc=ref_budget,
+                sort_by_unit=True,
+            )
+            citations.extend(
+                {
+                    "doc_id": d["id"],
+                    "name": d["name"],
+                    "unit_label": d.get("unit_label"),
+                    "source_url": d.get("source_url"),
+                    "excerpt": "",
+                }
+                for d in ref_docs
+            )
+        elif not payload.syllabus_doc_ids:
+            chunks = _retrieve_balanced_chunks(
+                query_str,
+                [],
+                top_k=12,
+                extra_keywords=extra_kw,
+                sort_by_unit=True,
+            )
+            citations = unique_citations(chunks)
+            context_block = format_context_block(chunks, max_total_chars=12000)
+    else:
+        chunks = _retrieve_balanced_chunks(
             query_str,
             ref_ids,
-            top_k=8 if is_ordered_plan else 12,
+            top_k=12,
             extra_keywords=extra_kw,
-            sort_by_unit=is_ordered_plan,
+            sort_by_unit=False,
         )
-        if (not is_ordered_plan or ref_ids or not payload.syllabus_doc_ids)
-        else []
-    )
+        citations = unique_citations(chunks)
+        context_block = format_context_block(chunks, max_total_chars=12000)
+
     all_citation_ids = _merge_unique_ids(
         payload.source_doc_ids,
         payload.syllabus_doc_ids,
         payload.timetable_doc_ids,
         payload.holiday_doc_ids,
     )
-    citations = unique_citations(chunks)
     cited_ids = {c["doc_id"] for c in citations}
     for extra_id in all_citation_ids:
         if extra_id not in cited_ids:
@@ -897,18 +1037,25 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
                 })
                 cited_ids.add(extra_id)
 
-    context_block = format_context_block(chunks, max_total_chars=6500 if is_ordered_plan else 12000)
-
     # Structured schedule assembly for Teaching Diary & 16-18 week Curricular Plan
     diary_schedule_block = ""
     diary_sessions: list[dict[str, str]] = []
     diary_skipped: list[dict[str, str]] = []
+    has_syllabus_text = False
     if is_ordered_plan:
         parts: list[str] = []
         if payload.syllabus_doc_ids:
-            syl_text = _read_docs_text(payload.syllabus_doc_ids, max_per_doc=5200, sort_by_unit=True)
+            syl_budget = 9500 if ref_ids else 12500
+            syl_text, _ = _read_relevant_docs_text(
+                payload.syllabus_doc_ids,
+                query_hint=subject_hint,
+                max_total_chars=syl_budget,
+                max_per_doc=syl_budget,
+                sort_by_unit=True,
+            )
             if syl_text:
-                parts.append(f"### SYLLABUS SOURCES (IN UNIT ORDER)\n{syl_text}")
+                has_syllabus_text = True
+                parts.append(f"### SYLLABUS SOURCES (STRICTLY FOLLOW THESE UNITS/TOPICS ONLY)\n{syl_text}")
 
         tt_file_text = _read_docs_text(payload.timetable_doc_ids, max_per_doc=3000) if payload.timetable_doc_ids else ""
         if payload.timetable_text.strip() or tt_file_text:
@@ -969,10 +1116,11 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         context_block=context_block,
         diary_schedule_block=diary_schedule_block,
         compact_diary_count=compact_count,
+        has_syllabus_text=has_syllabus_text,
     )
 
     if is_diary:
-        max_tokens = min(6500, max(3800, compact_count * 65 + 1200)) if compact_count else 5500
+        max_tokens = min(5000, max(3200, compact_count * 52 + 900)) if compact_count else 5200
     elif is_curricular:
         max_tokens = 5500
     else:
@@ -999,7 +1147,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
             primary_model=cfg["model"],
             groq_api_key=cfg["groq_api_key"],
             openrouter_api_key=cfg["openrouter_api_key"],
-            temperature=0.35,
+            temperature=0.15 if is_ordered_plan else 0.35,
             max_tokens=max_tokens,
             reject_truncated=is_ordered_plan,
             validator=validator,
