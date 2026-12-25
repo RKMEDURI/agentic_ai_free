@@ -26,7 +26,10 @@ from .latex_utils import convert_latex_in_text
 from .schedule import (
     assemble_teaching_diary_markdown,
     build_teaching_calendar_summary,
+    build_unit_allocation_plan,
     build_weekly_plan_schedule,
+    extract_unit_numbers,
+    find_extraneous_units,
     parse_compact_diary_rows,
 )
 from .llm import (
@@ -1042,6 +1045,8 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
     diary_sessions: list[dict[str, str]] = []
     diary_skipped: list[dict[str, str]] = []
     has_syllabus_text = False
+    syl_text = ""
+    planned_week_count = 0
     if is_ordered_plan:
         parts: list[str] = []
         if payload.syllabus_doc_ids:
@@ -1076,6 +1081,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
                 class_days=payload.class_days,
                 non_working_text=combined_holidays,
             )
+            planned_week_count = int(wk.get("week_count") or 0)
             if wk["prompt_block"]:
                 parts.append(f"### WEEKLY SCHEDULE ({wk['week_count']} WEEKS)\n{wk['prompt_block']}")
         else:
@@ -1102,6 +1108,24 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
             parts.append(f"### RAW HOLIDAYS / NON-WORKING / ON-DUTY NOTES\n{raw_hol}")
         diary_schedule_block = "\n\n".join(parts)
 
+    # Detect exact unit numbers present in the selected syllabus/sources so the LLM cannot invent extra units
+    detected_units: list[int] = []
+    max_unit_num = 0
+    if is_ordered_plan:
+        combined_source_text = "\n\n".join(p for p in [syl_text, context_block] if p)
+        detected_units = extract_unit_numbers(combined_source_text)
+        if len(detected_units) >= 2:
+            max_unit_num = max(detected_units)
+            alloc_total = len(diary_sessions) if (is_diary and diary_sessions) else planned_week_count
+            alloc_label = "session" if is_diary else "week"
+            alloc_block = build_unit_allocation_plan(detected_units, alloc_total, item_label=alloc_label)
+            if alloc_block:
+                diary_schedule_block = (
+                    f"{diary_schedule_block}\n\n{alloc_block}"
+                    if diary_schedule_block
+                    else alloc_block
+                )
+
     compact_count = len(diary_sessions) if (is_diary and diary_sessions) else 0
     messages = build_document_prompts(
         doc_type=payload.doc_type,
@@ -1117,6 +1141,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
         diary_schedule_block=diary_schedule_block,
         compact_diary_count=compact_count,
         has_syllabus_text=has_syllabus_text,
+        max_unit_num=max_unit_num,
     )
 
     if is_diary:
@@ -1136,9 +1161,30 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
                 raise ValueError(
                     f"Model returned only {len(parsed_rows)} of {compact_count} teaching diary sessions."
                 )
+            if max_unit_num > 0:
+                extras = find_extraneous_units(
+                    "\n".join(r.get("unit", "") for r in parsed_rows.values()),
+                    max_unit_num,
+                )
+                if extras:
+                    extra_lbl = ", ".join(f"Unit {u}" for u in extras)
+                    raise ValueError(
+                        f"Output invented extraneous unit(s) ({extra_lbl}) beyond syllabus Unit {max_unit_num}."
+                    )
             return parsed_rows
 
         validator = _validate_diary
+    elif is_ordered_plan and max_unit_num > 0:
+        def _validate_unit_cap(raw_text: str) -> str:
+            extras = find_extraneous_units(raw_text, max_unit_num)
+            if extras:
+                extra_lbl = ", ".join(f"Unit {u}" for u in extras)
+                raise ValueError(
+                    f"Output invented extraneous unit(s) ({extra_lbl}) beyond syllabus Unit {max_unit_num}."
+                )
+            return raw_text
+
+        validator = _validate_unit_cap
 
     try:
         res = await generate_text(

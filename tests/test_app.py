@@ -1094,6 +1094,76 @@ def test_diary_grounding_prompt_and_subject_aware_syllabus(client):
     assert text.index("Unit 1:") < text.index("Unit 5:")
 
 
+def test_unit_extraction_allocation_and_extraneous_cap():
+    from backend.llm import build_document_prompts
+    from backend.schedule import (
+        assemble_teaching_diary_markdown,
+        build_unit_allocation_plan,
+        extract_unit_numbers,
+        find_extraneous_units,
+    )
+
+    # Roman numerals without colons + textbook stray "Chapter 12" ignored
+    syl = (
+        "UNIT I Python IDEs and Setup\n"
+        "UNIT II NumPy Arrays and Indexing\n"
+        "Unit III Universal Functions\n"
+        "UNIT IV Pandas Series and DataFrames\n"
+        "Unit V Data Cleaning and IQR\n"
+        "Reference: See Chapter 12 of McKinney book."
+    )
+    units = extract_unit_numbers(syl)
+    assert units == [1, 2, 3, 4, 5]
+
+    # Ensure "Unit Introduction" does NOT trigger false unit match
+    assert extract_unit_numbers("Unit Introduction to course outcomes") == []
+
+    # Explicit 51-session allocation across 5 units + Revision
+    alloc = build_unit_allocation_plan(units, 51, item_label="session")
+    assert "5 UNITS ONLY" in alloc
+    assert "MAX UNIT IS Unit 5" in alloc
+    assert "DO NOT create Unit 6" in alloc
+    assert "Unit 1:" in alloc and "Unit 5:" in alloc
+    assert "Revision / Assessment:" in alloc
+
+    # Extraneous units detection catches Unit 6..9
+    assert find_extraneous_units("1 | Unit 1 | ...\n40 | Unit 6 | Regression\n48 | Unit 9 | Project", 5) == [6, 9]
+    assert find_extraneous_units("1 | Unit 1 | ...\n50 | Unit V | Review", 5) == []
+
+    # Prompt embeds strict unit cap
+    msgs = build_document_prompts(
+        doc_type="teaching_diary",
+        title="Data Science",
+        topic="Data Science",
+        custom_type_label="",
+        extra_instructions="",
+        duration_or_length="",
+        audience_level="",
+        language="en",
+        course_title="Data Science",
+        context_block="",
+        diary_schedule_block=alloc,
+        compact_diary_count=51,
+        has_syllabus_text=True,
+        max_unit_num=5,
+    )
+    assert "ONLY Units 1–5" in msgs[0]["content"]
+    assert "DO NOT create Unit 6" in msgs[0]["content"]
+
+    # Roman unit label normalizes to Arabic in assembled Unit-wise Summary
+    md = assemble_teaching_diary_markdown(
+        title="DS Diary",
+        sessions=[
+            {"session": "1", "date": "2026-07-13", "day": "Mon", "slot": "13:25-14:10"},
+            {"session": "2", "date": "2026-07-14", "day": "Tue", "slot": "13:25-14:10"},
+        ],
+        skipped=[],
+        llm_text="1 | UNIT I | Python IDEs | Lecture | Quiz\n2 | Unit 1 | Jupyter | Demo | Lab",
+    )
+    assert "| Unit 1 | Python IDEs, Jupyter | 2 |" in md
+
+
+
 
 
 

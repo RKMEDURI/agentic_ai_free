@@ -417,6 +417,17 @@ def assemble_teaching_diary_markdown(
             activity = "Short practice problems"
             status = "Planned"
 
+        um = re.match(
+            r"^\s*(?:unit|module|chapter)[\s._:\-]*((?:xii|xi|ix|x|viii|vii|vi|iv|v|iii|ii|i)|\d{1,2})\b\s*$",
+            unit,
+            re.IGNORECASE,
+        )
+        if um:
+            parsed_u = _parse_unit_token(um.group(1))
+            if parsed_u is not None:
+                unit = f"Unit {parsed_u}"
+                last_unit = unit
+
         if unit not in unit_counts:
             unit_order.append(unit)
             unit_counts[unit] = 0
@@ -452,5 +463,102 @@ def assemble_teaching_diary_markdown(
         lines.append(f"| {_clean_cell(u)} | {_clean_cell(topics_preview)} | {unit_counts[u]} |")
 
     return "\n".join(lines)
+
+
+_ROMAN_MAP = {
+    "i": 1, "ii": 2, "iii": 3, "iv": 4, "v": 5,
+    "vi": 6, "vii": 7, "viii": 8, "ix": 9, "x": 10,
+    "xi": 11, "xii": 12,
+}
+
+
+def _parse_unit_token(token: str) -> int | None:
+    t = (token or "").strip().lower()
+    if t.isdigit():
+        num = int(t)
+        return num if 1 <= num <= 12 else None
+    return _ROMAN_MAP.get(t)
+
+
+def extract_unit_numbers(text: str) -> list[int]:
+    """Extract sorted distinct unit numbers (Arabic & Roman) referenced in syllabus/source text."""
+    if not text:
+        return []
+    found: set[int] = set()
+    # Match Unit/Module/Chapter followed by 1..12 or Roman numeral I..XII
+    # Word boundary \b prevents "Unit I" from matching "Unit Introduction" while allowing "Unit I Intro"
+    pattern = re.compile(
+        r"\b(?:unit|module|chapter)[\s._:\-]*((?:xii|xi|ix|x|viii|vii|vi|iv|v|iii|ii|i)|\d{1,2})\b",
+        re.IGNORECASE,
+    )
+    for m in pattern.finditer(text):
+        num = _parse_unit_token(m.group(1))
+        if num is not None:
+            found.add(num)
+    if not found:
+        return []
+    # Keep only plausible contiguous course unit numbering starting near 1
+    # (avoids stray references like "Chapter 12" in a textbook citation inflating a 5-unit syllabus)
+    ordered = sorted(found)
+    if 1 in found:
+        clean: list[int] = []
+        last = 0
+        for n in ordered:
+            if n <= last + 1 or (last >= 2 and n <= last + 2 and n <= 8):
+                clean.append(n)
+                last = n
+            else:
+                break
+        return clean
+    return [n for n in ordered if n <= 8]
+
+
+def find_extraneous_units(raw_text: str, max_unit: int) -> list[int]:
+    """Return sorted unit numbers present in LLM output that exceed max_unit."""
+    if max_unit <= 0 or not raw_text:
+        return []
+    extras: set[int] = set()
+    pattern = re.compile(
+        r"\b(?:unit|module|chapter)[\s._:\-]*((?:xii|xi|ix|x|viii|vii|vi|iv|v|iii|ii|i)|\d{1,2})\b",
+        re.IGNORECASE,
+    )
+    for m in pattern.finditer(raw_text):
+        num = _parse_unit_token(m.group(1))
+        if num is not None and num > max_unit:
+            extras.add(num)
+    return sorted(extras)
+
+
+def build_unit_allocation_plan(unit_numbers: list[int], total_sessions: int, item_label: str = "session") -> str:
+    """Build an explicit per-unit session/week allocation block so the LLM never invents extra units."""
+    if not unit_numbers or total_sessions <= 0:
+        return ""
+    # Reserve final 1-2 sessions for Revision only when there are plenty of sessions (>3 per unit)
+    n_units = len(unit_numbers)
+    max_u = max(unit_numbers)
+    if item_label == "session" and total_sessions >= n_units * 4:
+        revision_slots = 2 if total_sessions >= 25 else 1
+    else:
+        revision_slots = 0
+    teaching_slots = max(n_units, total_sessions - revision_slots)
+    base, rem = divmod(teaching_slots, n_units)
+
+    lines = [
+        f"### EXACT ALLOWED UNITS ({n_units} UNITS ONLY — MAX UNIT IS Unit {max_u})",
+        f"ONLY the following {n_units} units exist in the provided course sources. "
+        f"DO NOT create Unit {max_u + 1}, Unit {max_u + 2}, or any unit beyond Unit {max_u}!",
+    ]
+    cur = 1
+    for i, u in enumerate(unit_numbers):
+        count = base + (1 if i < rem else 0)
+        end = min(total_sessions, cur + count - 1)
+        if cur <= end:
+            plural = f"{item_label}s" if count != 1 else item_label
+            lines.append(f"- Unit {u}: {item_label.title()}s {cur}–{end} ({count} {plural}) — expand ONLY topics from Unit {u} in the sources")
+            cur = end + 1
+    if revision_slots and cur <= total_sessions:
+        lines.append(f"- Revision / Assessment: {item_label.title()}s {cur}–{total_sessions} (Unit 1–{max_u} review & practice only)")
+    return "\n".join(lines)
+
 
 

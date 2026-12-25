@@ -923,11 +923,18 @@ def build_document_prompts(
     diary_schedule_block: str = "",
     compact_diary_count: int = 0,
     has_syllabus_text: bool = False,
+    max_unit_num: int = 0,
 ) -> list[dict[str, str]]:
     lang_rule = LANGUAGE_INSTRUCTIONS.get(language, LANGUAGE_INSTRUCTIONS["en"])
     template_guide = DOC_TYPE_TEMPLATES.get(doc_type, DOC_TYPE_TEMPLATES["custom"])
     doc_label = custom_type_label.strip() if doc_type == "custom" and custom_type_label.strip() else doc_type.replace("_", " ").title()
     target_subject = (title or topic or course_title).strip()
+    unit_cap_rule = (
+        f"- STRICT UNIT CAP: The provided course sources contain ONLY Units 1–{max_unit_num}. "
+        f"DO NOT create Unit {max_unit_num + 1}, Unit {max_unit_num + 2}, or any higher unit number!\n"
+        if max_unit_num > 0
+        else ""
+    )
 
     if doc_type == "teaching_diary" and compact_diary_count > 0:
         system_prompt = (
@@ -941,14 +948,16 @@ def build_document_prompts(
             "1 | Unit 1 | <Exact subtopic 1 from provided source> | Lecture & Slides | Concept check\n"
             "2 | Unit 1 | <Exact subtopic 2 from provided source> | Lecture & Examples | Practice problems\n"
             "CRITICAL GROUNDING RULES (DO NOT VIOLATE):\n"
-            "- STRICTLY use ONLY the units, topics, and subtopics explicitly present in the provided SYLLABUS SOURCES "
+            + unit_cap_rule
+            + "- STRICTLY use ONLY the units, topics, and subtopics explicitly present in the provided SYLLABUS SOURCES "
             "and/or COURSE SOURCE EXCERPTS below.\n"
             "- NEVER invent, assume, or pad with outside textbook topics that are NOT written in the provided documents "
-            "(for example, do NOT add Hadoop, MapReduce, Spark, Hive, Cloud, etc. unless they explicitly appear in the sources).\n"
+            "(for example, do NOT add Hadoop, MapReduce, Spark, Machine Learning, Regression, Classification, K-Means, "
+            "Clustering, scikit-learn, Mini-Project, etc. unless they explicitly appear in the sources).\n"
             f"- If a provided syllabus covers multiple subjects, extract ONLY the units/topics belonging to '{target_subject}'.\n"
-            "- If there are more teaching sessions than listed subtopics, split the EXISTING syllabus subtopics across "
-            "multiple sessions (e.g., 'Part 1: Theory', 'Part 2: Examples', 'Practice / Problem Solving', 'Lab / Demo', "
-            "'Unit Revision & Assessment') instead of inventing new topics.\n"
+            "- Follow the EXACT unit-to-session allocation plan given below! If there are more sessions than bullet subtopics "
+            "in a unit, split EXISTING subtopics into Part 1 / Part 2 / Worked Examples / Practice / Lab / Quiz / Revision "
+            "inside that SAME unit — NEVER invent new units or unrelated topics.\n"
             "- Output EVERY single session from 1 to "
             f"{compact_diary_count} without skipping, stopping early, or adding prose.\n"
             "- Use plain Unicode math symbols instead of LaTeX ($...$).\n"
@@ -960,12 +969,13 @@ def build_document_prompts(
             f"Document Type: {doc_label}\n"
             f"Structure Guidance: {template_guide}\n"
             "RULES:\n"
-            "- STRICT GROUNDING: Base ALL units, topics, and factual content ONLY on the provided Google Drive "
+            + unit_cap_rule
+            + "- STRICT GROUNDING: Base ALL units, topics, and factual content ONLY on the provided Google Drive "
             "SYLLABUS SOURCES and/or COURSE SOURCE EXCERPTS below. Do NOT invent or add outside syllabus topics "
             "that are not present in the provided documents.\n"
             f"- If the provided sources contain multiple subjects, include ONLY content relevant to '{target_subject}'.\n"
             "- If more sessions/weeks exist than listed subtopics, expand the existing topics (Part 1/2, Examples, "
-            "Practice, Lab, Revision) rather than introducing unmentioned topics.\n"
+            "Practice, Lab, Revision) inside those same units rather than introducing unmentioned units/topics.\n"
             "- Cite source filenames like [Unit-1.1.docx] where appropriate.\n"
             "- Output clean, polished, print-ready Markdown with clear headings, tables, and bullet points.\n"
             "- MATH & FORMATTING: Do NOT emit raw LaTeX delimiters like $...$ or commands like \\times, \\rightarrow. "
