@@ -980,6 +980,7 @@ def build_document_prompts(
             "Practice, Lab, Revision) inside those same units rather than introducing unmentioned units/topics.\n"
             "- Cite source filenames like [Unit-1.1.docx] where appropriate.\n"
             "- Output clean, polished, print-ready Markdown with clear headings, tables, and bullet points.\n"
+            "- NO RAW HTML: Do NOT emit HTML tags like `<br>`, `<b>`, `<i>`, `<p>`, `<ul>`, or `<li>` inside Markdown tables or prose; use plain Markdown formatting (e.g., `1) ... 2) ...` or bullet points outside tables).\n"
             "- MATH & FORMATTING: Do NOT emit raw LaTeX delimiters like $...$ or commands like \\times, \\rightarrow. "
             "Use clean printable Unicode math (e.g., (745)₈ = (7 × 8²) + (4 × 8¹) + (5 × 8⁰) = 485₁₀, "
             "(110101)₂ → 110 101 → (65)₈) so the document exports directly to Microsoft Word and PDF cleanly.\n"

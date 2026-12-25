@@ -75,6 +75,31 @@ _INLINE_TOKEN_RE = re.compile(
 )
 
 
+_HTML_TAG_STRIP_RE = re.compile(r"</?(?:b|strong|i|em|u|sub|sup|p|div|span|ul|ol|li)[^>]*>", re.IGNORECASE)
+_BR_TAG_RE = re.compile(r"<br\s*/?>|</(?:p|div|li)>", re.IGNORECASE)
+
+
+def _normalize_inline_html(text: str) -> str:
+    """Convert common LLM HTML tags to line breaks / bullets outside inline code spans."""
+    if "<" not in text:
+        return text
+    code_spans: list[str] = []
+
+    def _stash_code(m: re.Match[str]) -> str:
+        tok = f"\x00CS{len(code_spans)}\x00"
+        code_spans.append(m.group(0))
+        return tok
+
+    out = re.sub(r"`[^`]+`", _stash_code, text)
+    out = re.sub(r"</li>\s*(?=</(?:ul|ol)>)", "", out, flags=re.IGNORECASE)
+    out = _BR_TAG_RE.sub("\n", out)
+    out = re.sub(r"<li[^>]*>", "• ", out, flags=re.IGNORECASE)
+    out = _HTML_TAG_STRIP_RE.sub("", out)
+    for idx, orig in enumerate(code_spans):
+        out = out.replace(f"\x00CS{idx}\x00", orig)
+    return out
+
+
 def _run_xml(
     text: str,
     *,
@@ -102,13 +127,22 @@ def _run_xml(
         rpr_parts.append(f'<w:color w:val="{color}"/>')
 
     rpr = f"<w:rPr>{''.join(rpr_parts)}</w:rPr>" if rpr_parts else ""
-    safe = escape(text)
-    space_attr = ' xml:space="preserve"' if (text[:1].isspace() or text[-1:].isspace()) else ""
-    return f"<w:r>{rpr}<w:t{space_attr}>{safe}</w:t></w:r>"
+    parts = text.split("\n")
+    xml_pieces: list[str] = []
+    for p_idx, part in enumerate(parts):
+        if p_idx > 0:
+            xml_pieces.append("<w:r><w:br/></w:r>")
+        if not part:
+            continue
+        safe = escape(part)
+        space_attr = ' xml:space="preserve"' if (part[:1].isspace() or part[-1:].isspace()) else ""
+        xml_pieces.append(f"<w:r>{rpr}<w:t{space_attr}>{safe}</w:t></w:r>")
+    return "".join(xml_pieces)
 
 
 def _inline_runs_xml(text: str, base_bold: bool = False, base_italic: bool = False) -> str:
     """Parse inline Markdown + LaTeX math into native Word OOXML runs."""
+    text = _normalize_inline_html(text)
     runs: list[str] = []
     pos = 0
     for m in _INLINE_TOKEN_RE.finditer(text):

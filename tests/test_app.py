@@ -1219,16 +1219,63 @@ def test_diary_time_slots_excel_headers_and_status_by_date():
     assert "| 3 | 2026-12-26 | Sat | 15:45 to 16:30, 16:30 to 17:15 | Unit 1 | Topic C | Lab | Exercise | Planned |" in md
 
 
+def test_html_tags_cleaned_in_exports_and_prompt(client):
+    import io
+    import zipfile
+    from openpyxl import load_workbook
+    from backend.llm import build_document_prompts
 
+    md = (
+        "# Assignment 1\n\n"
+        "| Section | Question |\n"
+        "| --- | --- |\n"
+        "| A | Answer in short: <br>1. Define <b>hardware</b> <br>2. Explain <i>RAM</i> |\n"
+        "| B | List items: <ul><li>First item</li><li>Second item</li></ul> |\n"
+        "| C | Use the HTML tag `<div>` as a container <br>Next line |\n"
+    )
 
+    # 1) Word (.docx) export converts <br> to <w:br/>, strips stray HTML tags, preserves `<div>`
+    docx_resp = client.post("/api/export/docx", json={"title": "Assignment 1", "markdown": md})
+    assert docx_resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(docx_resp.content)) as zf:
+        doc_xml = zf.read("word/document.xml").decode("utf-8")
+    assert "<w:br/>" in doc_xml
+    assert "&lt;br&gt;" not in doc_xml
+    assert "&lt;b&gt;" not in doc_xml
+    assert "&lt;i&gt;" not in doc_xml
+    assert "&lt;ul&gt;" not in doc_xml
+    assert "&lt;li&gt;" not in doc_xml
+    assert "• First item" in doc_xml
+    assert "• Second item" in doc_xml
+    assert "&lt;div&gt;" in doc_xml
 
+    # 2) Excel (.xlsx) export converts <br> to newlines, strips stray HTML tags, preserves `<div>`
+    xlsx_resp = client.post("/api/export/xlsx", json={"title": "Assignment 1", "markdown": md})
+    assert xlsx_resp.status_code == 200
+    wb = load_workbook(io.BytesIO(xlsx_resp.content))
+    ws = wb.active
+    all_cells = [str(cell.value) for row in ws.iter_rows() for cell in row if cell.value is not None]
+    joined = "\n".join(all_cells)
+    assert "<br>" not in joined.lower()
+    assert "<b>" not in joined.lower()
+    assert "<i>" not in joined.lower()
+    assert "<li>" not in joined.lower()
+    assert "Answer in short: \n1. Define hardware \n2. Explain RAM" in joined
+    assert "• First item\n• Second item" in joined
+    assert "<div>" in joined
+    assert "Use the HTML tag <div> as a container \nNext line" in joined
 
-
-
-
-
-
-
-
-
-
+    # 3) Document generation system prompt instructs the LLM not to emit raw HTML tags
+    sys_prompt, _ = build_document_prompts(
+        doc_type="assignment",
+        title="Assignment 1",
+        topic="Unit 1",
+        custom_type_label="",
+        extra_instructions="",
+        duration_or_length="1 hour",
+        audience_level="Degree",
+        language="en",
+        course_title="CFOA",
+        context_block="Sample notes.",
+    )
+    assert "NO RAW HTML" in sys_prompt["content"]

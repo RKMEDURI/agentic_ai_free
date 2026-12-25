@@ -269,9 +269,26 @@
   const MATH_REGEX = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<!\\)(?<!\$)\$(?!\s)((?:[^$\n\\]|\\.)+?)(?<!\s)\$(?!\d)/g;
 
   function convertLatexToPlain(raw) {
-    const s = String(raw ?? '');
-    if (!s.includes('$') && !s.includes('\\')) return s;
-    return s.replace(MATH_REGEX, (_m, g1, g2, g3, g4) => latexExprToPlain(g1 ?? g2 ?? g3 ?? g4 ?? ''));
+    let s = String(raw ?? '');
+    if (s.includes('$') || s.includes('\\')) {
+      s = s.replace(MATH_REGEX, (_m, g1, g2, g3, g4) => latexExprToPlain(g1 ?? g2 ?? g3 ?? g4 ?? ''));
+    }
+    if (!s.includes('<')) return s;
+    // Protect fenced/inline code spans so HTML examples like `<div>` stay intact
+    const codeSpans = [];
+    s = s.replace(/```[\s\S]*?```|`[^`]+`/g, (m) => {
+      const id = `\u0000CS${codeSpans.length}\u0000`;
+      codeSpans.push(m);
+      return id;
+    });
+    s = s
+      .replace(/<\/li>\s*(?=<\/(?:ul|ol)>)/gi, '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<\/(?:p|div|li|tr|h[1-6])>/gi, '\n')
+      .replace(/<li[^>]*>/gi, '• ')
+      .replace(/<\/?(?:b|strong|i|em|u|sub|sup|p|div|span|ul|ol|li)[^>]*>/gi, '');
+    s = s.replace(/\u0000CS(\d+)\u0000/g, (_m, idx) => codeSpans[Number(idx)] || '');
+    return s;
   }
 
   function renderTextWithMath(raw) {
@@ -333,7 +350,26 @@
         return stash(latexExprToHtml(g1 ?? g2 ?? g3 ?? g4 ?? '', isBlock));
       });
     }
+    // Convert common HTML line-breaks / list tags emitted by LLMs inside table cells safely
+    s = s.replace(/<\/li>\s*(?=<\/(?:ul|ol)>)/gi, '');
+    s = s.replace(/<br\s*\/?>/gi, () => stash('<br>'));
+    s = s.replace(/<\/(?:p|div|li)>/gi, () => stash('<br>'));
+    s = s.replace(/<li[^>]*>/gi, '• ');
+    s = s.replace(/<\/?(?:p|div|span|ul|ol)[^>]*>/gi, '');
     s = escHtml(s);
+    // Re-enable strictly safe paired inline formatting tags (no attributes -> XSS-safe)
+    const tagMap = { b: 'strong', strong: 'strong', i: 'em', em: 'em', u: 'u', sub: 'sub', sup: 'sup' };
+    const safePairRe = /&lt;(b|strong|i|em|u|sub|sup)&gt;([\s\S]*?)&lt;\/\1&gt;/gi;
+    for (let pass = 0; pass < 4; pass++) {
+      const next = s.replace(safePairRe, (_m, tag, inner) => {
+        const safeTag = tagMap[tag.toLowerCase()];
+        return `<${safeTag}>${inner}</${safeTag}>`;
+      });
+      if (next === s) break;
+      s = next;
+    }
+    // Strip any leftover orphan safe tag markers
+    s = s.replace(/&lt;\/?(?:b|strong|i|em|u|sub|sup)&gt;/gi, '');
     // Bold + italic
     s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');

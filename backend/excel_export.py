@@ -29,15 +29,28 @@ _WHITE_FILL = PatternFill(start_color="FFFFFF", end_color="FFFFFF", fill_type="s
 
 
 def _clean_cell_text(raw: str) -> str:
-    """Strip inline Markdown markers and convert LaTeX math into clean Unicode text for Excel."""
+    """Strip inline Markdown markers, stray HTML tags, and convert LaTeX math into clean Excel text."""
     txt = convert_latex_in_text(raw or "")
-    # Replace HTML line breaks (<br>) if emitted by LLMs in markdown tables
-    txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.IGNORECASE)
-    # Remove bold/italic/code markdown markers cleanly
+    # Protect inline code spans so HTML examples like `<div>` stay intact
+    code_spans: list[str] = []
+
+    def _stash(m: re.Match[str]) -> str:
+        tok = f"\x00CS{len(code_spans)}\x00"
+        code_spans.append(m.group(1))
+        return tok
+
+    txt = re.sub(r"`([^`]+)`", _stash, txt)
+    # Replace HTML line breaks / block closers emitted by LLMs in markdown tables
+    txt = re.sub(r"</li>\s*(?=</(?:ul|ol)>)", "", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"<br\s*/?>|</(?:p|div|li)>", "\n", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"<li[^>]*>", "• ", txt, flags=re.IGNORECASE)
+    txt = re.sub(r"</?(?:b|strong|i|em|u|sub|sup|p|div|span|ul|ol)[^>]*>", "", txt, flags=re.IGNORECASE)
+    # Remove bold/italic markdown markers cleanly
     txt = re.sub(r"\*\*\*([^*]+)\*\*\*", r"\1", txt)
     txt = re.sub(r"\*\*([^*]+)\*\*", r"\1", txt)
     txt = re.sub(r"\*([^*\n]+)\*", r"\1", txt)
-    txt = re.sub(r"`([^`]+)`", r"\1", txt)
+    for idx, inner in enumerate(code_spans):
+        txt = txt.replace(f"\x00CS{idx}\x00", inner)
     return txt.strip()
 
 
