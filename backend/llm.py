@@ -877,6 +877,8 @@ DOC_TYPE_TEMPLATES: dict[str, str] = {
         "CRITICAL RULES:\n"
         "- STRICT UNIT ORDER: Progress sequentially from Unit 1 (1.1, 1.2, 1.3, 1.4...) through Unit 2, Unit 3, Unit 4, Unit 5 (and Lab/Practical sessions in syllabus order). NEVER jump ahead to later units or reorder topics out of sequence.\n"
         "- ONLY schedule classes on the exact valid working teaching dates listed in the schedule block; NEVER place a class on a listed holiday, non-working day, or on-duty (OD) day.\n"
+        "- In `Period / Time`, show ONLY the time slot (e.g., `12:40 to 13:25`, `13:25 to 14:10`).\n"
+        "- In `Status / Remarks`, mark `Completed` for all dates on or before today and `Planned` ONLY for future dates.\n"
         "- Keep each cell concise (short phrase, 3–8 words) when there are 30+ sessions so the ENTIRE table finishes cleanly without truncation.\n"
         "- Keep every table row on a single line (no blank lines inside tables) so it exports cleanly to Excel (.xlsx)."
     ),

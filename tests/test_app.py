@@ -951,8 +951,9 @@ def test_compact_diary_assembly_and_excel_export(client):
         course_title="Data Science",
     )
     assert "## Teaching Diary" in md
-    assert "| 1 | 2026-07-13 | Mon | 13:25-14:10 | Unit 1 | 1.1 Intro to Data Science |" in md
-    assert "| 4 | 2026-07-20 | Mon | 13:25-14:10 | Unit 2 | 2.2 Missing Value Handling |" in md
+    assert "| 1 | 2026-07-13 | Mon | 13:25 to 14:10 | Unit 1 | 1.1 Intro to Data Science |" in md
+    assert "| 4 | 2026-07-20 | Mon | 13:25 to 14:10 | Unit 2 | 2.2 Missing Value Handling |" in md
+    assert "| Completed |" in md
     assert "## Excluded Holidays & OD Days" in md
     assert "Faculty Workshop (OD)" in md
     assert "## Unit-wise Summary" in md
@@ -1161,6 +1162,62 @@ def test_unit_extraction_allocation_and_extraneous_cap():
         llm_text="1 | UNIT I | Python IDEs | Lecture | Quiz\n2 | Unit 1 | Jupyter | Demo | Lab",
     )
     assert "| Unit 1 | Python IDEs, Jupyter | 2 |" in md
+
+
+def test_diary_time_slots_excel_headers_and_status_by_date():
+    from datetime import date
+    from openpyxl import Workbook
+
+    from backend.extractor import extract_text_from_bytes
+    from backend.schedule import (
+        _count_slots_in_note,
+        assemble_teaching_diary_markdown,
+        format_time_slot,
+    )
+
+    # 1) Time slot extraction strips subject text and normalizes separators to "to"
+    assert format_time_slot("12:40 to 13:25 Data Science - Theory") == "12:40 to 13:25"
+    assert format_time_slot("13:25-14:10 | 14:10–14:55 Lab") == "13:25 to 14:10, 14:10 to 14:55"
+    assert format_time_slot("9.30-10.15 AM Theory") == "9:30 to 10:15 AM"
+    assert format_time_slot("CFOA - Theory") == "CFOA - Theory"
+
+    # 2) Period counting uses time ranges instead of over-counting "time | subject"
+    assert _count_slots_in_note("12:40 to 13:25 Data Science - Theory") == 1
+    assert _count_slots_in_note("13:25-14:10 | 14:10-14:55 Practical") == 2
+
+    # 3) Excel timetable header-to-cell mapping preserves exact time slots
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Day", "12:40 to 13:25", "13:25 to 14:10", "15:45 to 16:30"])
+    ws.append(["Monday", None, None, None])
+    ws.append(["Tuesday", "Data Science - Theory", None, None])
+    ws.append(["Friday", None, "Data Science - Theory", "Data Science - Lab"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    extracted = extract_text_from_bytes(buf.getvalue(), "Timetable.xlsx")
+    assert "Tuesday | 12:40 to 13:25 Data Science - Theory" in extracted
+    assert "Friday | 13:25 to 14:10 Data Science - Theory | 15:45 to 16:30 Data Science - Lab" in extracted
+
+    # 4) Status is Completed for past dates AND today, Planned ONLY for future dates
+    md = assemble_teaching_diary_markdown(
+        title="Data Science Diary",
+        sessions=[
+            {"session": "1", "date": "2026-12-24", "day": "Thu", "slot": "12:40 to 13:25 Data Science - Theory"},
+            {"session": "2", "date": "2026-12-25", "day": "Fri", "slot": "13:25-14:10"},
+            {"session": "3", "date": "2026-12-26", "day": "Sat", "slot": "15:45-16:30, 16:30-17:15 Lab"},
+        ],
+        skipped=[],
+        llm_text=(
+            "1 | Unit 1 | Topic A | Lecture | Quiz\n"
+            "2 | Unit 1 | Topic B | Demo | Practice\n"
+            "3 | Unit 1 | Topic C | Lab | Exercise\n"
+        ),
+        today_date=date(2026, 12, 25),
+    )
+    assert "| 1 | 2026-12-24 | Thu | 12:40 to 13:25 | Unit 1 | Topic A | Lecture | Quiz | Completed |" in md
+    assert "| 2 | 2026-12-25 | Fri | 13:25 to 14:10 | Unit 1 | Topic B | Demo | Practice | Completed |" in md
+    assert "| 3 | 2026-12-26 | Sat | 15:45 to 16:30, 16:30 to 17:15 | Unit 1 | Topic C | Lab | Exercise | Planned |" in md
+
 
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 DAY_NAME_MAP = {
@@ -196,8 +196,46 @@ def build_teaching_calendar_summary(
     }
 
 
+_TIME_TOKEN = r"\d{1,2}[:.]\d{2}(?:\s*[AaPp][Mm])?"
+_TIME_RANGE_RE = re.compile(
+    rf"({_TIME_TOKEN})\s*(?:to|–|—|-)\s*({_TIME_TOKEN})",
+    re.IGNORECASE,
+)
+
+
+def get_today_local() -> date:
+    """Return today's date in Asia/Kolkata (IST) with graceful fallback to system date."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    except Exception:
+        return date.today()
+
+
+def format_time_slot(note: str) -> str:
+    """Extract clean time slot range(s) like '12:40 to 13:25' from a timetable slot description."""
+    raw = (note or "").strip()
+    if not raw:
+        return "Scheduled class"
+    matches = _TIME_RANGE_RE.findall(raw)
+    if matches:
+        seen: list[str] = []
+        for start_t, end_t in matches:
+            s_clean = re.sub(r"\s+", " ", start_t.strip()).replace(".", ":")
+            e_clean = re.sub(r"\s+", " ", end_t.strip()).replace(".", ":")
+            slot = f"{s_clean} to {e_clean}"
+            if slot not in seen:
+                seen.append(slot)
+        return ", ".join(seen)
+    return raw
+
+
 def _count_slots_in_note(note: str) -> int:
     """Count scheduled periods on a weekday from a timetable slot string."""
+    matches = _TIME_RANGE_RE.findall(note or "")
+    if matches:
+        return max(1, len(matches))
     parts = [p.strip() for p in (note or "").split("|") if p.strip()]
     return max(1, len(parts))
 
@@ -375,9 +413,11 @@ def assemble_teaching_diary_markdown(
     skipped: list[dict[str, str]],
     llm_text: str,
     course_title: str = "",
+    today_date: date | None = None,
 ) -> str:
     """Deterministically build a complete 9-column Excel-ready Teaching Diary Markdown document."""
     parsed = parse_compact_diary_rows(llm_text, expected_count=len(sessions))
+    ref_today = today_date if today_date is not None else get_today_local()
     date_span = ""
     if sessions:
         date_span = f"*{sessions[0]['date']} to {sessions[-1]['date']} · {len(sessions)} sessions · {len(skipped)} holiday/OD day(s) skipped*"
@@ -408,14 +448,18 @@ def assemble_teaching_diary_markdown(
             topic = row["topic"]
             method = row["method"]
             activity = row["activity"]
-            status = row["status"]
             last_unit = unit
         else:
             unit = last_unit
             topic = "Revision / Guided Practice & Doubt Clearing"
             method = "Interactive Review"
             activity = "Short practice problems"
-            status = "Planned"
+
+        s_date = _parse_single_date(s.get("date", ""))
+        if s_date is not None:
+            status = "Completed" if s_date <= ref_today else "Planned"
+        else:
+            status = row["status"] if row else "Planned"
 
         um = re.match(
             r"^\s*(?:unit|module|chapter)[\s._:\-]*((?:xii|xi|ix|x|viii|vii|vi|iv|v|iii|ii|i)|\d{1,2})\b\s*$",
@@ -436,8 +480,9 @@ def assemble_teaching_diary_markdown(
         if len(unit_topics[unit]) < 4 and topic not in unit_topics[unit]:
             unit_topics[unit].append(topic)
 
+        time_slot_cell = format_time_slot(s.get("slot", "Scheduled class"))
         lines.append(
-            f"| {s_num} | {s['date']} | {s['day']} | {_clean_cell(s.get('slot', 'Scheduled class'))} | "
+            f"| {s_num} | {s['date']} | {s['day']} | {_clean_cell(time_slot_cell)} | "
             f"{_clean_cell(unit)} | {_clean_cell(topic)} | {_clean_cell(method)} | "
             f"{_clean_cell(activity)} | {_clean_cell(status)} |"
         )

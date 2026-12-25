@@ -156,12 +156,51 @@ def _extract_pdf_bytes(data: bytes) -> str:
 def _extract_xlsx_bytes(data: bytes) -> str:
     wb = load_workbook(io.BytesIO(data), data_only=True, read_only=True)
     sections: list[str] = []
+    time_range_re = re.compile(
+        r"\d{1,2}[:.]\d{2}(?:\s*[ap]m)?\s*(?:to|–|—|-)\s*\d{1,2}[:.]\d{2}(?:\s*[ap]m)?",
+        re.IGNORECASE,
+    )
+    weekday_re = re.compile(
+        r"^(?:mon(?:day)?|tue(?:s|sday)?|wed(?:nesday)?|thu(?:r|rs|rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)\b",
+        re.IGNORECASE,
+    )
     try:
         for sheet_name in wb.sheetnames:
             ws = wb[sheet_name]
-            lines: list[str] = []
+            raw_rows: list[list[str]] = []
             for row in ws.iter_rows(values_only=True):
-                vals = [str(v).strip() for v in row if v is not None and str(v).strip()]
+                cells = [str(v).strip() if v is not None else "" for v in row]
+                if any(cells):
+                    raw_rows.append(cells)
+
+            # Detect timetable header rows containing >= 2 time ranges so column alignment isn't lost
+            header_slots: list[str] | None = None
+            lines: list[str] = []
+            for cells in raw_rows:
+                time_hits = sum(1 for c in cells if time_range_re.search(c))
+                if time_hits >= 2:
+                    header_slots = cells
+                    non_empty = [c for c in cells if c]
+                    lines.append(" | ".join(non_empty))
+                    continue
+
+                if header_slots and cells and weekday_re.match(cells[0]):
+                    day_lbl = cells[0]
+                    paired: list[str] = []
+                    for col_idx in range(1, len(cells)):
+                        val = cells[col_idx]
+                        if not val or val.lower() in ("-", "—", "none", "free", "nil", "n/a", "blank", "lunch", "break"):
+                            continue
+                        slot_hdr = header_slots[col_idx] if col_idx < len(header_slots) else ""
+                        m_tr = time_range_re.search(slot_hdr) if slot_hdr else None
+                        if m_tr:
+                            paired.append(f"{m_tr.group(0)} {val}")
+                        else:
+                            paired.append(val)
+                    lines.append(" | ".join([day_lbl, *paired]) if paired else day_lbl)
+                    continue
+
+                vals = [c for c in cells if c]
                 if vals:
                     lines.append(" | ".join(vals))
             if lines:
