@@ -1355,3 +1355,107 @@ def test_curricular_plan_12_to_18_weeks_and_no_inverted_last_week(client):
     assert client.post("/api/schedule/preview", json={"doc_type": "curricular_plan", "num_weeks": 11}).status_code == 422
     assert client.post("/api/schedule/preview", json={"doc_type": "curricular_plan", "num_weeks": 19}).status_code == 422
 
+
+def test_teacher_pin_protects_endpoints_and_library(client, monkeypatch):
+    from backend import main as main_mod
+    from backend.storage import save_artifact
+
+    main_mod._pin_failures.clear()
+
+    # Seed one private teacher diary and one student quiz
+    teacher_art = save_artifact(
+        doc_type="teaching_diary",
+        title="Private Faculty Diary",
+        topic="Unit 1",
+        language="en",
+        mode="teacher",
+        source_names=["Syllabus.pdf"],
+        content_markdown="# Private Diary",
+    )
+    student_art = save_artifact(
+        doc_type="quiz",
+        title="Student Practice Quiz",
+        topic="Unit 1",
+        language="en",
+        mode="student",
+        source_names=["Unit-1.docx"],
+        content_markdown="# Student Quiz",
+    )
+
+    # Configure Teacher PIN via Settings (open before first PIN is set)
+    r_set = client.put("/api/settings", json={"teacher_pin": "246810"})
+    assert r_set.status_code == 200
+    assert r_set.json()["teacher_pin_enabled"] is True
+    assert r_set.json()["teacher_pin_source"] == "settings"
+    tok1 = r_set.json()["teacher_token"]
+    assert tok1
+
+    # 1) Unauthenticated calls to teacher routes are blocked (403)
+    assert client.put("/api/settings", json={"course_title": "Hacked"}).status_code == 403
+    assert client.post("/api/schedule/preview", json={"doc_type": "teaching_diary"}).status_code == 403
+    assert client.post("/api/generate/document", json={"doc_type": "teaching_notes"}).status_code == 403
+    assert client.patch(f"/api/artifacts/{teacher_art['id']}/share", json={"share_with_students": True}).status_code == 403
+    assert client.delete(f"/api/artifacts/{teacher_art['id']}").status_code == 403
+
+    # 2) Unauthenticated Saved Library hides teacher artifact even if view_mode=teacher is spoofed
+    stu_list = client.get("/api/artifacts?view_mode=teacher").json()["artifacts"]
+    stu_ids = [a["id"] for a in stu_list]
+    assert student_art["id"] in stu_ids
+    assert teacher_art["id"] not in stu_ids
+    assert client.get(f"/api/artifacts/{teacher_art['id']}").status_code == 403
+    assert client.get(f"/api/artifacts/{student_art['id']}").status_code == 200
+
+    # 3) Authenticated teacher sees both items and can selectively share/unshare
+    t_headers = {"X-Teacher-Token": tok1}
+    assert client.get("/api/auth/status", headers=t_headers).json()["teacher_unlocked"] is True
+    tea_ids = [a["id"] for a in client.get("/api/artifacts", headers=t_headers).json()["artifacts"]]
+    assert teacher_art["id"] in tea_ids
+    assert student_art["id"] in tea_ids
+
+    # Teacher shares the diary -> student can now view it
+    assert client.patch(
+        f"/api/artifacts/{teacher_art['id']}/share",
+        headers=t_headers,
+        json={"share_with_students": True},
+    ).status_code == 200
+    assert teacher_art["id"] in [a["id"] for a in client.get("/api/artifacts").json()["artifacts"]]
+    assert client.get(f"/api/artifacts/{teacher_art['id']}").status_code == 200
+
+    # Teacher unshares -> hidden again
+    client.patch(
+        f"/api/artifacts/{teacher_art['id']}/share",
+        headers=t_headers,
+        json={"share_with_students": False},
+    )
+    assert client.get(f"/api/artifacts/{teacher_art['id']}").status_code == 403
+
+    # 4) Wrong PIN rate-limiting (5 failures -> 429)
+    for _ in range(5):
+        assert client.post("/api/auth/teacher", json={"pin": "000000"}).status_code == 403
+    assert client.post("/api/auth/teacher", json={"pin": "246810"}).status_code == 429
+
+    # Clear rate limit bucket to test unlock + PIN rotation + env fallback
+    main_mod._pin_failures.clear()
+    r_unlock = client.post("/api/auth/teacher", json={"pin": "246810"})
+    assert r_unlock.status_code == 200
+    tok2 = r_unlock.json()["token"]
+    assert client.post("/api/schedule/preview", headers={"X-Teacher-Token": tok2}, json={"doc_type": "teaching_diary"}).status_code == 200
+
+    # 5) Rotating PIN immediately invalidates previous tokens
+    r_rot = client.put("/api/settings", headers={"X-Teacher-Token": tok2}, json={"teacher_pin": "998877"})
+    assert r_rot.status_code == 200
+    tok3 = r_rot.json()["teacher_token"]
+    assert client.post("/api/schedule/preview", headers={"X-Teacher-Token": tok2}, json={"doc_type": "teaching_diary"}).status_code == 403
+    assert client.post("/api/schedule/preview", headers={"X-Teacher-Token": tok3}, json={"doc_type": "teaching_diary"}).status_code == 200
+
+    # 6) Clearing DB PIN allows TEACHER_PIN env var fallback
+    monkeypatch.setenv("TEACHER_PIN", "envsecret")
+    r_clr = client.put("/api/settings", headers={"X-Teacher-Token": tok3}, json={"clear_teacher_pin": True})
+    assert r_clr.status_code == 200
+    assert r_clr.json()["teacher_pin_enabled"] is True
+    assert r_clr.json()["teacher_pin_source"] == "env"
+    assert client.post("/api/auth/teacher", json={"pin": "envsecret"}).status_code == 200
+    assert client.get(f"/api/artifacts/{teacher_art['id']}").status_code == 403
+    main_mod._pin_failures.clear()
+
+

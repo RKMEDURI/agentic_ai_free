@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import hmac
+import json
 import logging
 import os
 import re
+import secrets
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -61,6 +66,7 @@ from .storage import (
     replace_drive_documents,
     save_artifact,
     set_setting,
+    update_artifact_metadata,
     upsert_uploaded_document,
 )
 
@@ -104,19 +110,105 @@ def _effective_provider_config() -> dict[str, str]:
     }
 
 
+_SESSION_SECRET = os.environ.get("SESSION_SECRET") or secrets.token_hex(32)
+_TOKEN_TTL_SECONDS = 12 * 3600
+_PIN_FAIL_WINDOW_SECONDS = 300
+_PIN_MAX_FAILS = 5
+_pin_failures: dict[str, list[float]] = {}
+
+
 def _hash_pin(pin: str) -> str:
     return hashlib.sha256(f"vidyaai-pin:{pin}".encode("utf-8")).hexdigest()
 
 
-def _verify_teacher_pin(pin_header: str | None) -> None:
-    """Enforce optional Teacher Settings PIN only when a teacher explicitly enables one."""
-    stored_hash = get_setting("teacher_pin_hash")
-    if not stored_hash:
-        return
-    if not pin_header or _hash_pin(pin_header.strip()) != stored_hash:
+def _effective_teacher_pin_hash() -> tuple[str, str]:
+    """Return (sha256_hash, source) prioritizing Settings override then TEACHER_PIN env var."""
+    stored = (get_setting("teacher_pin_hash") or "").strip()
+    if stored:
+        return stored, "settings"
+    env_pin = (os.environ.get("TEACHER_PIN") or "").strip()
+    if env_pin:
+        return _hash_pin(env_pin), "env"
+    return "", ""
+
+
+def _signing_key(pin_hash: str) -> bytes:
+    """Bind session signatures to the active PIN hash so rotating/clearing the PIN revokes tokens."""
+    return hashlib.sha256(f"{_SESSION_SECRET}:{pin_hash}".encode("utf-8")).digest()
+
+
+def _issue_teacher_token(pin_hash: str) -> str:
+    payload = {"role": "teacher", "exp": int(time.time()) + _TOKEN_TTL_SECONDS}
+    body = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).rstrip(b"=")
+    sig = base64.urlsafe_b64encode(
+        hmac.new(_signing_key(pin_hash), body, hashlib.sha256).digest()
+    ).rstrip(b"=")
+    return f"{body.decode('ascii')}.{sig.decode('ascii')}"
+
+
+def _is_valid_teacher_token(token: str | None, pin_hash: str) -> bool:
+    if not token or not pin_hash or "." not in token:
+        return False
+    parts = token.strip().split(".", 1)
+    if len(parts) != 2:
+        return False
+    body_b64, sig_b64 = parts
+    expected_sig = base64.urlsafe_b64encode(
+        hmac.new(_signing_key(pin_hash), body_b64.encode("ascii"), hashlib.sha256).digest()
+    ).rstrip(b"=").decode("ascii")
+    if not hmac.compare_digest(sig_b64, expected_sig):
+        return False
+    try:
+        padded = body_b64 + "=" * (-len(body_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        return payload.get("role") == "teacher" and int(payload.get("exp") or 0) > int(time.time())
+    except Exception:
+        return False
+
+
+def _is_teacher_authenticated(
+    pin_header: str | None = None,
+    token_header: str | None = None,
+) -> bool:
+    """Return True if no PIN is configured, OR caller holds a valid teacher token or PIN."""
+    pin_hash, _ = _effective_teacher_pin_hash()
+    if not pin_hash:
+        return True
+    if _is_valid_teacher_token(token_header, pin_hash):
+        return True
+    if pin_header and hmac.compare_digest(_hash_pin(pin_header.strip()), pin_hash):
+        return True
+    return False
+
+
+def _verify_teacher_pin(
+    pin_header: str | None = None,
+    token_header: str | None = None,
+) -> None:
+    """Enforce Teacher PIN/token authentication on protected endpoints whenever a PIN is set."""
+    if not _is_teacher_authenticated(pin_header, token_header):
         raise HTTPException(
             status_code=403,
-            detail="Teacher Settings PIN required or incorrect.",
+            detail="Teacher access locked. Please unlock Teacher Mode with your PIN.",
+        )
+
+
+def _client_ip(request: Request) -> str:
+    fwd = (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+    if fwd:
+        return fwd
+    return request.client.host if request.client else "unknown"
+
+
+def _check_pin_rate_limit(ip: str) -> None:
+    now = time.time()
+    recent = [ts for ts in _pin_failures.get(ip, []) if now - ts < _PIN_FAIL_WINDOW_SECONDS]
+    _pin_failures[ip] = recent
+    if len(recent) >= _PIN_MAX_FAILS:
+        wait_s = max(1, int(_PIN_FAIL_WINDOW_SECONDS - (now - recent[0])))
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed PIN attempts. Try again in {wait_s} seconds.",
         )
 
 
@@ -264,13 +356,21 @@ class SchedulePreviewRequest(BaseModel):
     hours_per_week: int = Field(default=4, ge=1, le=20)
 
 
+class TeacherAuthRequest(BaseModel):
+    pin: str = ""
+
+
+class ArtifactShareRequest(BaseModel):
+    share_with_students: bool = False
+
+
 class TestLLMRequest(BaseModel):
     provider: Literal["groq", "openrouter"] | None = None
     model: str | None = None
     api_key: str | None = None
 
 
-# ---- Health & Config ----
+# ---- Health, Auth & Config ----
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
@@ -278,10 +378,57 @@ async def health() -> dict[str, Any]:
     return {"status": "ok", "stats": stats}
 
 
+@app.get("/api/auth/status")
+async def get_auth_status(
+    x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    pin_hash, pin_src = _effective_teacher_pin_hash()
+    return {
+        "teacher_pin_enabled": bool(pin_hash),
+        "teacher_pin_source": pin_src,
+        "teacher_unlocked": _is_teacher_authenticated(x_teacher_pin, x_teacher_token),
+    }
+
+
+@app.post("/api/auth/teacher")
+async def unlock_teacher_mode(
+    payload: TeacherAuthRequest,
+    request: Request,
+) -> dict[str, Any]:
+    pin_hash, pin_src = _effective_teacher_pin_hash()
+    if not pin_hash:
+        return {
+            "unlocked": True,
+            "pin_required": False,
+            "token": "",
+            "expires_in": 0,
+        }
+    ip = _client_ip(request)
+    _check_pin_rate_limit(ip)
+    candidate = (payload.pin or "").strip()
+    if not candidate or not hmac.compare_digest(_hash_pin(candidate), pin_hash):
+        _pin_failures.setdefault(ip, []).append(time.time())
+        raise HTTPException(status_code=403, detail="Incorrect Teacher PIN. Please try again.")
+    _pin_failures.pop(ip, None)
+    token = _issue_teacher_token(pin_hash)
+    return {
+        "unlocked": True,
+        "pin_required": True,
+        "pin_source": pin_src,
+        "token": token,
+        "expires_in": _TOKEN_TTL_SECONDS,
+    }
+
+
 @app.get("/api/config")
-async def get_config() -> dict[str, Any]:
+async def get_config(
+    x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
+) -> dict[str, Any]:
     cfg = _effective_provider_config()
     stats = get_corpus_stats()
+    pin_hash, pin_src = _effective_teacher_pin_hash()
     return {
         "course_title": get_setting("course_title") or "VidyaAI Course Hub",
         "drive_folder_id": get_setting("drive_folder_id") or "",
@@ -297,7 +444,9 @@ async def get_config() -> dict[str, Any]:
         "openrouter_key_source": cfg["openrouter_key_source"],
         "drive_api_key_configured": bool(cfg["drive_api_key"]),
         "drive_api_key_source": cfg["drive_key_source"],
-        "teacher_pin_enabled": bool(get_setting("teacher_pin_hash")),
+        "teacher_pin_enabled": bool(pin_hash),
+        "teacher_pin_source": pin_src,
+        "teacher_unlocked": _is_teacher_authenticated(x_teacher_pin, x_teacher_token),
         "stats": stats,
     }
 
@@ -306,8 +455,9 @@ async def get_config() -> dict[str, Any]:
 async def update_settings(
     payload: SettingsUpdate,
     x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _verify_teacher_pin(x_teacher_pin)
+    _verify_teacher_pin(x_teacher_pin, x_teacher_token)
 
     if payload.course_title is not None:
         set_setting("course_title", payload.course_title.strip() or "VidyaAI Course Hub")
@@ -347,20 +497,31 @@ async def update_settings(
     elif payload.drive_api_key and payload.drive_api_key.strip():
         set_setting("drive_api_key", payload.drive_api_key.strip())
 
+    new_token: str | None = None
     if payload.clear_teacher_pin:
         delete_setting("teacher_pin_hash")
+        new_token = ""
     elif payload.teacher_pin and payload.teacher_pin.strip():
-        set_setting("teacher_pin_hash", _hash_pin(payload.teacher_pin.strip()))
+        pin_hash = _hash_pin(payload.teacher_pin.strip())
+        set_setting("teacher_pin_hash", pin_hash)
+        new_token = _issue_teacher_token(pin_hash)
 
-    return await get_config()
+    cfg_resp = await get_config(
+        x_teacher_pin=x_teacher_pin,
+        x_teacher_token=(new_token if new_token is not None else x_teacher_token),
+    )
+    if new_token is not None:
+        cfg_resp["teacher_token"] = new_token
+    return cfg_resp
 
 
 @app.post("/api/settings/test-llm")
 async def test_llm_connection(
     payload: TestLLMRequest,
     x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _verify_teacher_pin(x_teacher_pin)
+    _verify_teacher_pin(x_teacher_pin, x_teacher_token)
     cfg = _effective_provider_config()
     provider = payload.provider or cfg["provider"]
     model = (payload.model or cfg["model"] or PROVIDER_CONFIGS[provider]["default_model"]).strip()
@@ -388,8 +549,9 @@ async def test_llm_connection(
 async def api_sync_drive(
     payload: DriveSyncRequest,
     x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _verify_teacher_pin(x_teacher_pin)
+    _verify_teacher_pin(x_teacher_pin, x_teacher_token)
     raw_folder = (payload.folder_url or get_setting("drive_folder_url") or get_setting("drive_folder_id") or "").strip()
     if not raw_folder:
         raise HTTPException(status_code=400, detail="Please enter a Google Drive folder URL or ID first.")
@@ -452,8 +614,9 @@ async def api_sync_drive(
 async def upload_source(
     file: UploadFile = File(...),
     x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _verify_teacher_pin(x_teacher_pin)
+    _verify_teacher_pin(x_teacher_pin, x_teacher_token)
     filename = Path(file.filename or "document.txt").name
     data = await file.read()
     if len(data) > MAX_UPLOAD_BYTES:
@@ -503,8 +666,9 @@ async def api_preview_source(doc_id: str) -> dict[str, Any]:
 async def api_delete_source(
     doc_id: str,
     x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _verify_teacher_pin(x_teacher_pin)
+    _verify_teacher_pin(x_teacher_pin, x_teacher_token)
     if not delete_document(doc_id):
         raise HTTPException(status_code=404, detail="Document not found.")
     return {"deleted": doc_id, "stats": get_corpus_stats()}
@@ -590,7 +754,11 @@ async def api_chat(payload: ChatRequest) -> dict[str, Any]:
 # ---- Quiz & Academic Document Generators ----
 
 @app.post("/api/generate/quiz")
-async def api_generate_quiz(payload: QuizRequest) -> dict[str, Any]:
+async def api_generate_quiz(
+    payload: QuizRequest,
+    x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
+) -> dict[str, Any]:
     cfg = _effective_provider_config()
     if not cfg["groq_api_key"] and not cfg["openrouter_api_key"]:
         raise HTTPException(
@@ -662,7 +830,11 @@ async def api_generate_quiz(payload: QuizRequest) -> dict[str, Any]:
             title=quiz["title"],
             topic=payload.topic,
             language=payload.language,
-            mode=payload.mode,
+            mode=(
+                payload.mode
+                if _is_teacher_authenticated(x_teacher_pin, x_teacher_token)
+                else "student"
+            ),
             source_names=source_names,
             content_markdown=markdown,
             content_json=quiz,
@@ -880,7 +1052,12 @@ def _retrieve_balanced_chunks(
 
 
 @app.post("/api/schedule/preview")
-async def api_schedule_preview(payload: SchedulePreviewRequest) -> dict[str, Any]:
+async def api_schedule_preview(
+    payload: SchedulePreviewRequest,
+    x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_teacher_pin(x_teacher_pin, x_teacher_token)
     tt_extra = _read_docs_text(payload.timetable_doc_ids, max_per_doc=4000) if payload.timetable_doc_ids else ""
     combined_tt = "\n".join(p for p in [payload.timetable_text, tt_extra] if p.strip())
     holiday_extra = _read_docs_text(payload.holiday_doc_ids, max_per_doc=5000) if payload.holiday_doc_ids else ""
@@ -936,7 +1113,12 @@ async def api_export_xlsx(payload: ExcelExportRequest) -> Response:
 
 
 @app.post("/api/generate/document")
-async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
+async def api_generate_document(
+    payload: DocumentGenRequest,
+    x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_teacher_pin(x_teacher_pin, x_teacher_token)
     cfg = _effective_provider_config()
     if not cfg["groq_api_key"] and not cfg["openrouter_api_key"]:
         raise HTTPException(
@@ -1260,24 +1442,58 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
 async def api_list_artifacts(
     doc_type: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
+    view_mode: str | None = Query(default=None),
+    x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    return {"artifacts": list_artifacts(doc_type=doc_type or None, limit=limit)}
+    is_teacher = _is_teacher_authenticated(x_teacher_pin, x_teacher_token)
+    # In Student UI mode (view_mode=student) or when PIN is enabled & unauthenticated, show only student/shared items
+    student_only = (not is_teacher) or (view_mode == "student")
+    return {"artifacts": list_artifacts(doc_type=doc_type or None, limit=limit, student_only=student_only)}
 
 
 @app.get("/api/artifacts/{artifact_id}")
-async def api_get_artifact(artifact_id: str) -> dict[str, Any]:
+async def api_get_artifact(
+    artifact_id: str,
+    x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
+) -> dict[str, Any]:
     art = get_artifact(artifact_id)
     if not art:
         raise HTTPException(status_code=404, detail="Artifact not found.")
+    is_public = art.get("mode") == "student" or bool((art.get("metadata") or {}).get("share_with_students"))
+    if not is_public and not _is_teacher_authenticated(x_teacher_pin, x_teacher_token):
+        raise HTTPException(
+            status_code=403,
+            detail="Teacher access locked. Please unlock Teacher Mode with your PIN.",
+        )
     return {"artifact": art}
+
+
+@app.patch("/api/artifacts/{artifact_id}/share")
+async def api_share_artifact(
+    artifact_id: str,
+    payload: ArtifactShareRequest,
+    x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_teacher_pin(x_teacher_pin, x_teacher_token)
+    updated = update_artifact_metadata(
+        artifact_id,
+        {"share_with_students": bool(payload.share_with_students)},
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Artifact not found.")
+    return {"artifact": updated}
 
 
 @app.delete("/api/artifacts/{artifact_id}")
 async def api_delete_artifact(
     artifact_id: str,
     x_teacher_pin: str | None = Header(default=None),
+    x_teacher_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    _verify_teacher_pin(x_teacher_pin)
+    _verify_teacher_pin(x_teacher_pin, x_teacher_token)
     if not delete_artifact(artifact_id):
         raise HTTPException(status_code=404, detail="Artifact not found.")
     return {"deleted": artifact_id, "stats": get_corpus_stats()}

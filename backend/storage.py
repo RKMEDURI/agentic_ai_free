@@ -389,30 +389,61 @@ def _hydrate_artifact(row: sqlite3.Row) -> dict[str, Any]:
     return d
 
 
-def list_artifacts(doc_type: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+def list_artifacts(
+    doc_type: str | None = None,
+    limit: int = 50,
+    student_only: bool = False,
+) -> list[dict[str, Any]]:
     with _connect() as conn:
+        sql_limit = "" if student_only else "LIMIT ?"
         if doc_type:
+            params: tuple[Any, ...] = (doc_type,) if student_only else (doc_type, limit)
             rows = conn.execute(
-                """
+                f"""
                 SELECT * FROM artifacts
                 WHERE doc_type = ?
                 ORDER BY created_at DESC
-                LIMIT ?
+                {sql_limit}
                 """,
-                (doc_type, limit),
+                params,
             ).fetchall()
         else:
+            params = () if student_only else (limit,)
             rows = conn.execute(
-                "SELECT * FROM artifacts ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                f"SELECT * FROM artifacts ORDER BY created_at DESC {sql_limit}",
+                params,
             ).fetchall()
-        return [_hydrate_artifact(r) for r in rows]
+        items = [_hydrate_artifact(r) for r in rows]
+        if student_only:
+            items = [
+                a for a in items
+                if a.get("mode") == "student" or bool((a.get("metadata") or {}).get("share_with_students"))
+            ][:limit]
+        return items
 
 
 def get_artifact(artifact_id: str) -> dict[str, Any] | None:
     with _connect() as conn:
         row = conn.execute("SELECT * FROM artifacts WHERE id = ?", (artifact_id,)).fetchone()
         return _hydrate_artifact(row) if row else None
+
+
+def update_artifact_metadata(artifact_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+    """Merge metadata updates into an existing artifact and return the hydrated record."""
+    with _connect() as conn:
+        row = conn.execute("SELECT metadata_json FROM artifacts WHERE id = ?", (artifact_id,)).fetchone()
+        if not row:
+            return None
+        try:
+            meta = json.loads(row["metadata_json"] or "{}")
+        except json.JSONDecodeError:
+            meta = {}
+        meta.update(updates)
+        conn.execute(
+            "UPDATE artifacts SET metadata_json = ? WHERE id = ?",
+            (json.dumps(meta, ensure_ascii=False), artifact_id),
+        )
+    return get_artifact(artifact_id)
 
 
 def delete_artifact(artifact_id: str) -> bool:

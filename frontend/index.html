@@ -79,6 +79,10 @@
           <div class="status-meta llm-meta" id="llm-status-meta">Groq · Not set</div>
         </div>
 
+        <button id="lock-teacher-btn" class="ghost-btn sm lock-teacher-btn hidden" type="button">
+          Lock Teacher Mode
+        </button>
+
         <button id="install-app-btn" class="install-btn hidden" type="button">
           <svg viewBox="0 0 24 24" class="icon"><path d="M5 20h14v-2H5v2Zm7-18v12.17l3.59-3.58L17 12l-5 5-5-5 1.41-1.41L11 14.17V2h1Z"/></svg>
           <span data-i18n="installApp">Install App</span>
@@ -530,10 +534,14 @@
 
               <div class="form-group">
                 <label for="setting-teacher-pin">
-                  <span data-i18n="teacherPinLabel">Optional Teacher Settings PIN</span>
+                  <span data-i18n="teacherPinLabel">Teacher Mode PIN / Password</span>
                   <span id="pin-status-badge" class="inline-badge"></span>
                 </label>
-                <input id="setting-teacher-pin" type="password" placeholder="Leave blank so anyone with the link can edit" autocomplete="off" />
+                <div class="pin-input-row">
+                  <input id="setting-teacher-pin" type="password" placeholder="Set a PIN/password to lock Teacher Studio, Drive &amp; private Library" autocomplete="new-password" />
+                  <button id="clear-pin-btn" class="ghost-btn sm hidden" type="button">Remove PIN</button>
+                </div>
+                <span class="hint-text">Blocks students from opening Teacher Studio, Settings, and unshared teacher documents. Tip: set <code>TEACHER_PIN</code> in Render env vars to keep it active across restarts.</span>
               </div>
 
               <div class="form-actions">
@@ -580,6 +588,29 @@
         <button id="modal-close-btn" class="icon-btn" type="button" aria-label="Close">✕</button>
       </div>
       <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Teacher PIN Unlock Modal -->
+  <div id="teacher-pin-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
+    <div class="modal-backdrop" id="pin-modal-backdrop"></div>
+    <div class="modal-card pin-modal-card">
+      <div class="modal-header">
+        <h3 id="pin-modal-title">Unlock Teacher Mode</h3>
+        <button id="pin-modal-close-btn" class="icon-btn" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="teacher-pin-form" class="modal-body stack-form">
+        <p class="hint-text" style="margin:0;">Enter your Teacher PIN or password to access Teacher Studio, Drive &amp; Settings, and private teacher documents.</p>
+        <div class="form-group" style="margin-bottom:0;">
+          <label for="pin-modal-input">Teacher PIN</label>
+          <input id="pin-modal-input" type="password" placeholder="Enter PIN" autocomplete="current-password" required />
+        </div>
+        <div id="pin-modal-error" class="pin-error hidden" role="alert"></div>
+        <div class="btn-row" style="justify-content:flex-end;margin-top:4px;">
+          <button id="pin-modal-cancel-btn" class="ghost-btn sm" type="button">Cancel</button>
+          <button id="pin-modal-submit-btn" class="primary-btn sm" type="submit">Unlock</button>
+        </div>
+      </form>
     </div>
   </div>
 

@@ -2281,3 +2281,45 @@ input[type="date"] {
     color: #000 !important;
   }
 }
+
+/* ---------- Teacher PIN Gate & Library Sharing ---------- */
+.lock-teacher-btn {
+  width: 100%;
+  margin-top: 8px;
+  justify-content: center;
+  font-size: 0.8rem;
+}
+.pin-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.pin-input-row input {
+  flex: 1;
+  min-width: 0;
+}
+.pin-modal-card {
+  max-width: 400px;
+}
+.pin-error {
+  color: var(--danger, #b42318);
+  background: rgba(180, 35, 24, 0.08);
+  border: 1px solid rgba(180, 35, 24, 0.25);
+  border-radius: 8px;
+  padding: 7px 10px;
+  font-size: 0.82rem;
+}
+.inline-badge.warn {
+  background: var(--gold-soft);
+  color: var(--gold, #b26b00);
+}
+.meta-pill.shared {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.share-toggle-btn.shared {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+

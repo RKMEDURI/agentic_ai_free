@@ -17,7 +17,8 @@
     quizSubmitted: false,
     quizTimerId: null,
     quizTimeLeft: 0,
-    teacherPin: sessionStorage.getItem('vidya_pin') || '',
+    teacherToken: sessionStorage.getItem('vidya_teacher_token') || '',
+    pendingTeacherSwitch: false,
     deferredInstallPrompt: null,
     pickers: {
       quizSources: new Set(),
@@ -310,7 +311,7 @@
 
   async function apiFetch(path, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
-    if (state.teacherPin) headers['X-Teacher-Pin'] = state.teacherPin;
+    if (state.teacherToken) headers['X-Teacher-Token'] = state.teacherToken;
     if (opts.body && !(opts.body instanceof FormData) && !headers['Content-Type']) {
       headers['Content-Type'] = 'application/json';
     }
@@ -319,13 +320,16 @@
     try { data = await resp.json(); } catch (_) { /* empty */ }
     if (!resp.ok) {
       const detail = (data && data.detail) || `Request failed (${resp.status})`;
-      if (resp.status === 403 && String(detail).toLowerCase().includes('pin')) {
-        const entered = window.prompt('Enter Teacher Settings PIN:');
-        if (entered) {
-          state.teacherPin = entered;
-          sessionStorage.setItem('vidya_pin', entered);
-          return apiFetch(path, opts);
-        }
+      if (
+        resp.status === 403 &&
+        path !== '/api/auth/teacher' &&
+        (String(detail).toLowerCase().includes('pin') || String(detail).toLowerCase().includes('locked'))
+      ) {
+        state.teacherToken = '';
+        sessionStorage.removeItem('vidya_teacher_token');
+        if (state.config) state.config.teacher_unlocked = false;
+        if (state.mode === 'teacher') applyMode('student');
+        openTeacherPinModal(true);
       }
       throw new Error(detail);
     }
@@ -526,6 +530,99 @@
     updateStatusCard();
   }
 
+  function updateLockButton() {
+    const btn = $('#lock-teacher-btn');
+    if (!btn) return;
+    const show = state.mode === 'teacher' && Boolean(state.config && state.config.teacher_pin_enabled);
+    btn.classList.toggle('hidden', !show);
+  }
+
+  function openTeacherPinModal(switchAfter = true) {
+    state.pendingTeacherSwitch = switchAfter;
+    const modal = $('#teacher-pin-modal');
+    const errEl = $('#pin-modal-error');
+    const input = $('#pin-modal-input');
+    if (!modal) return;
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+    input.value = '';
+    modal.classList.remove('hidden');
+    setTimeout(() => input.focus(), 40);
+  }
+
+  function closeTeacherPinModal() {
+    $('#teacher-pin-modal')?.classList.add('hidden');
+    state.pendingTeacherSwitch = false;
+  }
+
+  async function handleTeacherPinSubmit(e) {
+    e.preventDefault();
+    const input = $('#pin-modal-input');
+    const errEl = $('#pin-modal-error');
+    const btn = $('#pin-modal-submit-btn');
+    const pin = input.value.trim();
+    if (!pin) return;
+    btn.disabled = true;
+    btn.textContent = 'Checking...';
+    errEl.classList.add('hidden');
+    try {
+      const res = await fetch('/api/auth/teacher', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin }),
+      });
+      let data = null;
+      try { data = await res.json(); } catch (_) { /* empty */ }
+      if (!res.ok) {
+        throw new Error((data && data.detail) || 'Incorrect Teacher PIN.');
+      }
+      if (data && data.token) {
+        state.teacherToken = data.token;
+        sessionStorage.setItem('vidya_teacher_token', data.token);
+      }
+      if (state.config) state.config.teacher_unlocked = true;
+      const shouldSwitch = state.pendingTeacherSwitch;
+      closeTeacherPinModal();
+      showToast('Teacher Mode unlocked', 'success');
+      if (shouldSwitch) {
+        applyMode('teacher');
+      } else {
+        updateLockButton();
+      }
+      if (state.view === 'library') loadLibrary();
+    } catch (err) {
+      errEl.textContent = err.message || 'Incorrect Teacher PIN.';
+      errEl.classList.remove('hidden');
+      input.select();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Unlock';
+    }
+  }
+
+  function lockTeacherMode() {
+    state.teacherToken = '';
+    sessionStorage.removeItem('vidya_teacher_token');
+    if (state.config) state.config.teacher_unlocked = false;
+    applyMode('student');
+    if (state.view === 'library') loadLibrary();
+    showToast('Teacher Mode locked', 'success');
+  }
+
+  function requestModeSwitch(mode) {
+    if (mode === 'teacher') {
+      const locked = Boolean(
+        state.config && state.config.teacher_pin_enabled && !state.config.teacher_unlocked
+      );
+      if (locked) {
+        openTeacherPinModal(true);
+        return;
+      }
+    }
+    applyMode(mode);
+    if (state.view === 'library') loadLibrary();
+  }
+
   function applyMode(mode) {
     state.mode = mode;
     localStorage.setItem('vidya_mode', mode);
@@ -540,6 +637,7 @@
     if (mode === 'student' && (state.view === 'studio' || state.view === 'settings')) {
       switchView('chat');
     }
+    updateLockButton();
     applyTranslations();
   }
 
@@ -588,9 +686,20 @@
       updateKeyBadge('#groq-key-badge', cfg.groq_configured, cfg.groq_key_source);
       updateKeyBadge('#openrouter-key-badge', cfg.openrouter_configured, cfg.openrouter_key_source);
       const pinBadge = $('#pin-status-badge');
-      pinBadge.textContent = cfg.teacher_pin_enabled ? 'Enabled' : 'Off';
-      pinBadge.classList.toggle('ok', cfg.teacher_pin_enabled);
+      const clearPinBtn = $('#clear-pin-btn');
+      if (cfg.teacher_pin_enabled) {
+        pinBadge.textContent = cfg.teacher_pin_source === 'env' ? 'Enabled (env)' : 'Enabled';
+        pinBadge.classList.add('ok');
+        pinBadge.classList.remove('warn');
+        clearPinBtn?.classList.toggle('hidden', cfg.teacher_pin_source === 'env');
+      } else {
+        pinBadge.textContent = 'Off — Unprotected';
+        pinBadge.classList.remove('ok');
+        pinBadge.classList.add('warn');
+        clearPinBtn?.classList.add('hidden');
+      }
 
+      updateLockButton();
       updateStatusCard();
     } catch (err) {
       showToast(`Could not load settings: ${err.message}`, 'error');
@@ -1996,33 +2105,59 @@
     const listEl = $('#library-list');
     $('#library-viewer').classList.add('hidden');
     try {
-      const qs = state.libraryFilter ? `?doc_type=${encodeURIComponent(state.libraryFilter)}` : '';
+      const params = new URLSearchParams();
+      if (state.libraryFilter) params.set('doc_type', state.libraryFilter);
+      params.set('view_mode', state.mode === 'teacher' ? 'teacher' : 'student');
+      const qs = params.toString() ? `?${params.toString()}` : '';
       const data = await apiFetch(`/api/artifacts${qs}`);
       const items = data.artifacts || [];
       if (!items.length) {
         listEl.innerHTML = `<div class="card" style="grid-column:1/-1;text-align:center;color:var(--text-muted);">${escHtml(t('emptyLibrary'))}</div>`;
         return;
       }
-      listEl.innerHTML = items.map((art) => `
+      const isTeacherView = state.mode === 'teacher';
+      listEl.innerHTML = items.map((art) => {
+        const isShared = Boolean(art.metadata && art.metadata.share_with_students);
+        const canShare = isTeacherView && art.mode === 'teacher';
+        const canDelete = isTeacherView || art.mode === 'student';
+        return `
         <div class="card library-item">
           <div>
             <div class="q-meta-row" style="margin-bottom:6px;">
               <span class="meta-pill accent">${escHtml(art.doc_type.replace('_', ' '))}</span>
               <span class="meta-pill">${escHtml(art.language.toUpperCase())}</span>
               <span class="meta-pill">${escHtml(art.mode)}</span>
+              ${isShared ? '<span class="meta-pill shared">Shared</span>' : ''}
             </div>
             <h3>${escHtml(art.title)}</h3>
             <p>${new Date(art.created_at).toLocaleString()}</p>
           </div>
           <div class="btn-row">
             <button class="primary-btn sm" data-open-art="${escHtml(art.id)}" type="button">${escHtml(t('openBtn'))}</button>
-            <button class="danger-btn sm" data-del-art="${escHtml(art.id)}" type="button">${escHtml(t('deleteBtn'))}</button>
+            ${canShare ? `<button class="ghost-btn sm share-toggle-btn ${isShared ? 'shared' : ''}" data-share-art="${escHtml(art.id)}" data-share-state="${isShared ? '1' : '0'}" type="button">${isShared ? 'Unshare' : 'Share w/ Students'}</button>` : ''}
+            ${canDelete ? `<button class="danger-btn sm" data-del-art="${escHtml(art.id)}" type="button">${escHtml(t('deleteBtn'))}</button>` : ''}
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
 
       listEl.querySelectorAll('[data-open-art]').forEach((btn) => {
         btn.addEventListener('click', () => openArtifact(btn.dataset.openArt));
+      });
+      listEl.querySelectorAll('[data-share-art]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const nextShared = btn.dataset.shareState !== '1';
+          try {
+            await apiFetch(`/api/artifacts/${btn.dataset.shareArt}/share`, {
+              method: 'PATCH',
+              body: JSON.stringify({ share_with_students: nextShared }),
+            });
+            showToast(nextShared ? 'Shared with students' : 'Hidden from students', 'success');
+            loadLibrary();
+          } catch (err) {
+            showToast(err.message, 'error');
+          }
+        });
       });
       listEl.querySelectorAll('[data-del-art]').forEach((btn) => {
         btn.addEventListener('click', async () => {
@@ -2150,17 +2285,41 @@
     if (ok) body.openrouter_api_key = ok;
     if (pin) {
       body.teacher_pin = pin;
-      state.teacherPin = pin;
-      sessionStorage.setItem('vidya_pin', pin);
     }
 
     try {
-      await apiFetch('/api/settings', { method: 'PUT', body: JSON.stringify(body) });
+      const res = await apiFetch('/api/settings', { method: 'PUT', body: JSON.stringify(body) });
+      if (res && typeof res.teacher_token === 'string') {
+        state.teacherToken = res.teacher_token;
+        if (res.teacher_token) {
+          sessionStorage.setItem('vidya_teacher_token', res.teacher_token);
+        } else {
+          sessionStorage.removeItem('vidya_teacher_token');
+        }
+      }
       $('#setting-groq-key').value = '';
       $('#setting-openrouter-key').value = '';
       $('#setting-teacher-pin').value = '';
       await loadConfig();
-      showToast('AI model settings saved!', 'success');
+      showToast(pin ? 'Settings saved & Teacher PIN enabled!' : 'AI model settings saved!', 'success');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  }
+
+  async function handleClearPin() {
+    if (!window.confirm('Remove Teacher PIN protection? Anyone with the link will be able to access Teacher Mode.')) {
+      return;
+    }
+    try {
+      await apiFetch('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({ clear_teacher_pin: true }),
+      });
+      state.teacherToken = '';
+      sessionStorage.removeItem('vidya_teacher_token');
+      await loadConfig();
+      showToast('Teacher PIN removed', 'success');
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -2192,10 +2351,16 @@
   /* ---------- Initialization & Event Binding ---------- */
   function bindEvents() {
     // Mode switches
-    $$('.mode-btn').forEach((btn) => btn.addEventListener('click', () => applyMode(btn.dataset.mode)));
+    $$('.mode-btn').forEach((btn) => btn.addEventListener('click', () => requestModeSwitch(btn.dataset.mode)));
     $('#mobile-mode-toggle').addEventListener('click', () => {
-      applyMode(state.mode === 'student' ? 'teacher' : 'student');
+      requestModeSwitch(state.mode === 'student' ? 'teacher' : 'student');
     });
+    $('#lock-teacher-btn')?.addEventListener('click', lockTeacherMode);
+    $('#clear-pin-btn')?.addEventListener('click', handleClearPin);
+    $('#teacher-pin-form')?.addEventListener('submit', handleTeacherPinSubmit);
+    $('#pin-modal-close-btn')?.addEventListener('click', closeTeacherPinModal);
+    $('#pin-modal-cancel-btn')?.addEventListener('click', closeTeacherPinModal);
+    $('#pin-modal-backdrop')?.addEventListener('click', closeTeacherPinModal);
 
     // Navigation
     $$('.nav-item, .bottom-tab').forEach((btn) => {
@@ -2365,18 +2530,25 @@
   async function init() {
     applyTheme(state.theme);
     const params = new URLSearchParams(window.location.search);
-    if (params.get('mode') === 'teacher' || params.get('mode') === 'student') {
-      state.mode = params.get('mode');
-    }
+    const requestedMode = (params.get('mode') === 'teacher' || params.get('mode') === 'student')
+      ? params.get('mode')
+      : state.mode;
     bindEvents();
-    applyMode(state.mode);
+    // Always start safely in Student mode until server auth status confirms Teacher unlock
+    applyMode('student');
+    await loadConfig();
+    const canEnterTeacher = !state.config?.teacher_pin_enabled || state.config?.teacher_unlocked;
+    if (requestedMode === 'teacher' && canEnterTeacher) {
+      applyMode('teacher');
+    } else if (requestedMode === 'teacher' && state.config?.teacher_pin_enabled && params.get('mode') === 'teacher') {
+      openTeacherPinModal(true);
+    }
     const reqView = params.get('view');
     if (reqView && ['chat', 'quiz', 'studio', 'library', 'settings'].includes(reqView)) {
       if (!(state.mode === 'student' && (reqView === 'studio' || reqView === 'settings'))) {
         switchView(reqView);
       }
     }
-    await loadConfig();
     await loadSources();
   }
 
