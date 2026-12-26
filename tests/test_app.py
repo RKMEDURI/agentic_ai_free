@@ -1279,3 +1279,79 @@ def test_html_tags_cleaned_in_exports_and_prompt(client):
         context_block="Sample notes.",
     )
     assert "NO RAW HTML" in sys_prompt["content"]
+
+
+def test_curricular_plan_12_to_18_weeks_and_no_inverted_last_week(client):
+    from datetime import datetime
+
+    # 1) Exact screenshot scenario: Jan 4 -> Apr 16, 2027 is 15 weeks, even when num_weeks=16
+    resp = client.post(
+        "/api/schedule/preview",
+        json={
+            "doc_type": "curricular_plan",
+            "start_date": "2027-01-04",
+            "end_date": "2027-04-16",
+            "num_weeks": 16,
+            "hours_per_week": 6,
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["week_count"] == 15
+    assert len(data["weeks"]) == 15
+    assert data["weeks"][-1]["week_range"] == "12-Apr-2027 - 16-Apr-2027"
+    assert data["weeks"][-1]["hours_available"] > 0
+    for w in data["weeks"]:
+        s_str, e_str = w["week_range"].split(" - ")
+        s_dt = datetime.strptime(s_str, "%d-%b-%Y").date()
+        e_dt = datetime.strptime(e_str, "%d-%b-%Y").date()
+        assert s_dt <= e_dt
+        assert e_dt <= datetime(2027, 4, 16).date()
+
+    # 2) Explicit 12-week semester without end date
+    r12 = client.post(
+        "/api/schedule/preview",
+        json={
+            "doc_type": "curricular_plan",
+            "start_date": "2027-01-04",
+            "num_weeks": 12,
+            "hours_per_week": 4,
+        },
+    )
+    assert r12.status_code == 200
+    assert r12.json()["week_count"] == 12
+    assert len(r12.json()["weeks"]) == 12
+
+    # 3) Explicit 18-week maximum semester
+    r18 = client.post(
+        "/api/schedule/preview",
+        json={
+            "doc_type": "curricular_plan",
+            "start_date": "2027-01-04",
+            "num_weeks": 18,
+            "hours_per_week": 4,
+        },
+    )
+    assert r18.status_code == 200
+    assert r18.json()["week_count"] == 18
+
+    # 4) Shorter than 12 weeks date span never emits an inverted week past end_date
+    r_short = client.post(
+        "/api/schedule/preview",
+        json={
+            "doc_type": "curricular_plan",
+            "start_date": "2027-01-04",
+            "end_date": "2027-03-12",  # 10 weeks
+            "num_weeks": 12,
+            "hours_per_week": 4,
+        },
+    )
+    assert r_short.status_code == 200
+    short_data = r_short.json()
+    assert short_data["week_count"] == 10
+    assert short_data["weeks"][-1]["week_range"] == "08-Mar-2027 - 12-Mar-2027"
+
+    # 5) Out-of-bounds week counts are rejected by API validation
+    assert client.post("/api/schedule/preview", json={"doc_type": "curricular_plan", "num_weeks": 11}).status_code == 422
+    assert client.post("/api/schedule/preview", json={"doc_type": "curricular_plan", "num_weeks": 19}).status_code == 422
+

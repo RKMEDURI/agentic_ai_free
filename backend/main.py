@@ -241,7 +241,7 @@ class DocumentGenRequest(BaseModel):
     class_days: list[str] = Field(default_factory=list)
     timetable_text: str = ""
     non_working_days_text: str = ""
-    num_weeks: int = Field(default=16, ge=16, le=18)
+    num_weeks: int = Field(default=16, ge=12, le=18)
     hours_per_week: int = Field(default=4, ge=1, le=20)
     save_to_library: bool = True
 
@@ -260,7 +260,7 @@ class SchedulePreviewRequest(BaseModel):
     timetable_doc_ids: list[str] = Field(default_factory=list)
     non_working_days_text: str = ""
     holiday_doc_ids: list[str] = Field(default_factory=list)
-    num_weeks: int = Field(default=16, ge=16, le=18)
+    num_weeks: int = Field(default=16, ge=12, le=18)
     hours_per_week: int = Field(default=4, ge=1, le=20)
 
 
@@ -1040,7 +1040,7 @@ async def api_generate_document(payload: DocumentGenRequest) -> dict[str, Any]:
                 })
                 cited_ids.add(extra_id)
 
-    # Structured schedule assembly for Teaching Diary & 16-18 week Curricular Plan
+    # Structured schedule assembly for Teaching Diary & 12-18 week Curricular Plan
     diary_schedule_block = ""
     diary_sessions: list[dict[str, str]] = []
     diary_skipped: list[dict[str, str]] = []

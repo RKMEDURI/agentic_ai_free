@@ -2252,12 +2252,12 @@
         $('#diary-schedule-panel').classList.toggle('hidden', !(isDiary || isCurricular));
         $('#curricular-weeks-row').classList.toggle('hidden', !isCurricular);
         $('#schedule-panel-title').textContent = isCurricular
-          ? 'Curricular Plan Weekly Schedule (16–18 Weeks)'
+          ? 'Curricular Plan Weekly Schedule (12–18 Weeks)'
           : 'Teaching Diary Schedule & Calendar';
         $('#schedule-panel-sub').textContent = isCurricular
           ? 'Generates exact 11-column template matching your college sample (Excel .xlsx with merged headers & totals)'
           : 'Select syllabus, timetable, class days & non-working / on-duty dates';
-        $('#diary-preview-btn').textContent = isCurricular ? 'Preview 16–18 Week Schedule' : 'Preview Working Days';
+        $('#diary-preview-btn').textContent = isCurricular ? 'Preview 12–18 Week Schedule' : 'Preview Working Days';
         $('#diary-preview-result').textContent = '';
       });
     });

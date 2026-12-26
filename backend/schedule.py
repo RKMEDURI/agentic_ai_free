@@ -250,8 +250,8 @@ def build_weekly_plan_schedule(
     class_days: list[str] | None = None,
     non_working_text: str = "",
 ) -> dict[str, Any]:
-    """Build an exact 16-18 week schedule matching the college Curricular Plan template."""
-    clamped_weeks = max(16, min(18, int(num_weeks or 16)))
+    """Build a 12-18 week schedule matching the college Curricular Plan template."""
+    clamped_weeks = max(12, min(18, int(num_weeks or 16)))
     start = _parse_single_date(start_date_str) if start_date_str else None
     end = _parse_single_date(end_date_str) if end_date_str else None
     excluded = parse_non_working_days(non_working_text)
@@ -262,10 +262,11 @@ def build_weekly_plan_schedule(
     timetable_weekly_hours = sum(_count_slots_in_note(day_notes.get(wd, "")) for wd in active_weekdays) if day_notes else 0
     default_week_hours = timetable_weekly_hours if (timetable_text.strip() and timetable_weekly_hours > 0) else max(1, int(hours_per_week or 4))
 
-    # If both start and end date span 16-18 weeks, respect that exact count
+    # If both start and end date are given, respect their exact span within 12-18 weeks
+    # (and never emit a week whose start date is after end_date).
     if start and end and end >= start:
         span_weeks = ((end - start).days // 7) + 1
-        if 16 <= span_weeks <= 18:
+        if 12 <= span_weeks <= 18:
             clamped_weeks = span_weeks
 
     weeks: list[dict[str, Any]] = []
@@ -275,8 +276,10 @@ def build_weekly_plan_schedule(
     if start:
         for w_idx in range(clamped_weeks):
             wk_start = start + timedelta(days=w_idx * 7)
+            if end and wk_start > end:
+                break
             wk_end = wk_start + timedelta(days=5 if 6 not in active_weekdays else 6)
-            if end and wk_end > end and w_idx == clamped_weeks - 1:
+            if end and wk_end > end:
                 wk_end = end
 
             # Count valid teaching hours in this week skipping non-working / OD days
@@ -319,8 +322,9 @@ def build_weekly_plan_schedule(
             })
             total_hours += default_week_hours
 
+    actual_weeks = len(weeks)
     lines = [
-        f"CURRICULAR PLAN WEEKLY SCHEDULE: EXACTLY {clamped_weeks} WEEKS | Total Hours Available: {total_hours} | Skipped Class Days (Holidays/OD): {total_skipped}"
+        f"CURRICULAR PLAN WEEKLY SCHEDULE: EXACTLY {actual_weeks} WEEKS | Total Hours Available: {total_hours} | Skipped Class Days (Holidays/OD): {total_skipped}"
     ]
     if day_notes:
         lines.append(
@@ -328,7 +332,7 @@ def build_weekly_plan_schedule(
                 f"{WEEKDAY_LABELS[wd]} ({day_notes[wd]})" for wd in sorted(day_notes.keys())
             )
         )
-    lines.append("EXACT WEEKLY ROWS (generate one table row for EACH S.No. from 1 to " + str(clamped_weeks) + "):")
+    lines.append("EXACT WEEKLY ROWS (generate one table row for EACH S.No. from 1 to " + str(actual_weeks) + "):")
     for w in weeks:
         hol_note = f" | Holidays/OD: {w['holidays']}" if w["holidays"] else ""
         lines.append(
@@ -336,7 +340,7 @@ def build_weekly_plan_schedule(
         )
 
     return {
-        "week_count": clamped_weeks,
+        "week_count": actual_weeks,
         "total_hours": total_hours,
         "skipped_count": total_skipped,
         "weeks": weeks,

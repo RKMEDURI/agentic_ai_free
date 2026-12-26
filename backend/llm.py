@@ -883,14 +883,14 @@ DOC_TYPE_TEMPLATES: dict[str, str] = {
         "- Keep every table row on a single line (no blank lines inside tables) so it exports cleanly to Excel (.xlsx)."
     ),
     "curricular_plan": (
-        "Create a complete, Excel-ready week-based **Curricular Plan** spanning **16 to 18 weeks** "
+        "Create a complete, Excel-ready week-based **Curricular Plan** spanning **12 to 18 weeks** "
         "matching the exact 11-column college template below.\n"
         "Output this primary table section FIRST with these EXACT 11 column headers:\n"
         "`## Curricular Plan`\n"
         "`| S.No. | Month | Week (Start Date - End Date) | Hours Available | Paper | Topic Name | Additional Inputs / Value Addition | Curricular Activity - Activity | Curricular Activity - Hours Allotted | Co-curricular Activity - Activity | Co-curricular Activity - Hours Allotted |`\n"
         "Followed by a concise summary table `## Unit-wise Summary` (`| Unit | Key Topics | Weeks Covered | Hours |`).\n"
         "CRITICAL RULES:\n"
-        "- Generate EXACTLY the number of weekly rows listed in the provided WEEKLY SCHEDULE block (16 to 18 weeks, one row per week, S.No. 1 through N).\n"
+        "- Generate EXACTLY the number of weekly rows listed in the provided WEEKLY SCHEDULE block (12 to 18 weeks, one row per week, S.No. 1 through N).\n"
         "- Copy `S.No.`, `Month`, `Week (Start Date - End Date)`, and `Hours Available` EXACTLY from the provided schedule block (if a week has holidays/OD days, reflect the reduced hours and mention them briefly if helpful).\n"
         "- Progress `Topic Name` STRICTLY in ascending Unit order (Unit 1 → Unit 2 → Unit 3 → Unit 4 → Unit 5, followed by Revision / Practicals / Internal Assessment).\n"
         "- Use concise numeric values ONLY (e.g., `2`, `3`, `1`, `0`) in `Hours Available` and both `Hours Allotted` columns so Excel `=SUM()` formulas calculate accurately.\n"
